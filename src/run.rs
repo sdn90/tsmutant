@@ -1,0 +1,245 @@
+pub mod settings;
+pub mod suite;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use globset::Glob;
+use tempfile::TempDir;
+use thiserror::Error;
+
+use crate::baseline::coverage::{coverage_by_mutant, incomplete_files_by_mutant};
+use crate::baseline::relevance::RelevanceOfStockFiles;
+use crate::baseline::routes::RoutedBaseline;
+use crate::changes::error::ChangesError;
+use crate::changes::git::changed_files;
+use crate::changes::lines::ChangedFiles;
+use crate::modules::build::{ProjectBuild, build_project};
+use crate::modules::discovery::find_source_files;
+use crate::modules::error::BuildError;
+use crate::modules::manifest::{ModuleId, MutantRecord};
+use crate::modules::project::ProjectRoot;
+use crate::mutants::id::MutantId;
+use crate::report::document::Report;
+use crate::report::position::SourceLines;
+use crate::report::results::{MutantScope, PhaseTimes, RunResults};
+use crate::report::summary::{CacheUse, Summary};
+use crate::run::settings::{ResolvedSuite, RunSettings};
+use crate::run::suite::{MeasuredSuite, SuiteInputs};
+use crate::schedule::mutants::{RunTotals, run_mutants};
+use crate::workers::error::WorkerError;
+use crate::workers::pool::WorkerPool;
+use crate::workers::run_loop::LoopChoice;
+
+#[derive(Debug, Error)]
+pub enum RunError {
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    Changes(#[from] ChangesError),
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+    #[error("the instrumented source and the build do not have the same mutants")]
+    DifferentMutants,
+    #[error("cannot create a working directory: {0}")]
+    WorkingDirectory(io::Error),
+    #[error("cannot write the report {}: {error}", path.display())]
+    Report { path: PathBuf, error: io::Error },
+    #[error("cannot write the trace {}: {error}", path.display())]
+    Trace { path: PathBuf, error: io::Error },
+}
+
+pub struct RunRequest<'r> {
+    pub mutate: &'r [Glob],
+    pub run_loop: LoopChoice,
+    pub jobs: NonZeroUsize,
+    pub report: &'r Path,
+    pub trace: Option<&'r Path>,
+    pub cache: Option<&'r Path>,
+    pub changed_since: Option<&'r str>,
+}
+
+pub struct FinishedRun {
+    measured_files: usize,
+    results: RunResults,
+    times: PhaseTimes,
+    totals: RunTotals,
+    cache: Option<CacheUse>,
+    worker_starts: u32,
+}
+
+impl FinishedRun {
+    pub fn summary(&self) -> Summary<'_> {
+        Summary {
+            measured_files: self.measured_files,
+            cache: self.cache.as_ref(),
+            results: &self.results,
+            times: self.times,
+            totals: self.totals,
+            worker_starts: self.worker_starts,
+        }
+    }
+}
+
+pub fn run_project(
+    project: &ProjectRoot,
+    request: &RunRequest<'_>,
+) -> Result<FinishedRun, RunError> {
+    let changes = request
+        .changed_since
+        .map(|revision| changed_files(project.path(), revision).map(|files| (revision, files)))
+        .transpose()?;
+    let directory = TempDir::with_prefix("tsmutant-").map_err(RunError::WorkingDirectory)?;
+    let inside = |name: &str| directory.path().join(name);
+    let mut times = PhaseTimes::default();
+
+    let (settings, suite) = timed(&mut times.settings, || {
+        let settings = RunSettings::below(directory.path())?;
+        let suite = settings.resolve(project.path(), request.run_loop)?;
+        Ok::<_, RunError>((settings, suite))
+    })?;
+    let ResolvedSuite { test_files, plan } = suite;
+    let build_directory = inside("build");
+    let (sources, build) = timed(&mut times.build, || {
+        let sources =
+            find_source_files(project, request.mutate, None)?.with_test_files(test_files)?;
+        let build = build_project(project, &sources, &build_directory)?;
+        Ok::<_, RunError>((sources, build))
+    })?;
+    let mutants: BTreeSet<MutantId> = match &changes {
+        None => build
+            .manifest
+            .mutants
+            .iter()
+            .map(|mutant| MutantId(mutant.id))
+            .collect(),
+        Some((_, files)) => mutants_in_changed_lines(&build, files),
+    };
+    let scope = match changes {
+        None => MutantScope::AllMutants,
+        Some((revision, _)) => MutantScope::ChangedLines {
+            revision: revision.into(),
+            mutants_in_all_lines: build.manifest.mutants.len(),
+        },
+    };
+    let outputs = [Some(request.report), request.trace];
+    let suite = SuiteInputs {
+        project,
+        settings: &settings,
+        sources: &sources,
+        build: &build,
+        build_directory: &build_directory,
+        instrumented_source: &inside("instrumented"),
+        mutants: &mutants,
+        cache: request.cache,
+        outputs: outputs
+            .into_iter()
+            .flatten()
+            .filter_map(canonical)
+            .collect(),
+    };
+    let mut pool = WorkerPool::new(request.jobs, directory.path());
+    let suite = suite.measure(plan, &mut pool, &mut times)?;
+    let measured = &suite.baseline.measured;
+    let coverage = coverage_by_mutant(mutants.iter().copied(), &suite.imports, measured);
+    let finished = timed(&mut times.mutants, || {
+        let relevance = RelevanceOfStockFiles::new(&build.manifest, measured, &suite.stock_files);
+        run_mutants(
+            &mut pool,
+            &coverage,
+            measured,
+            &suite.stock_files,
+            &relevance,
+            &suite.known,
+        )
+    })?;
+    let cache = timed(&mut times.cache_write, || {
+        request.cache.map(|_| suite.save(&finished.outcomes))
+    });
+    if let Some(path) = request.trace {
+        File::create(path)
+            .and_then(|file| finished.trace.write_to(BufWriter::new(file)))
+            .map_err(|error| RunError::Trace {
+                path: path.into(),
+                error,
+            })?;
+    }
+    let totals = finished.totals;
+    let measured_files = suite.files() - suite.reused_files;
+    let MeasuredSuite {
+        imports,
+        baseline,
+        stock_files,
+        ..
+    } = suite;
+    let incomplete = incomplete_files_by_mutant(&imports, baseline.incomplete_files());
+    let ProjectBuild { manifest, .. } = build;
+    let baseline = RoutedBaseline::new(baseline, stock_files);
+    let results = RunResults::new(scope, manifest, baseline, coverage, &incomplete, finished);
+    write_report(&results, times, request.report).map_err(|error| RunError::Report {
+        path: request.report.into(),
+        error,
+    })?;
+    Ok(FinishedRun {
+        measured_files,
+        results,
+        times,
+        totals,
+        cache,
+        worker_starts: pool.starts(),
+    })
+}
+
+fn mutants_in_changed_lines(build: &ProjectBuild, changes: &ChangedFiles) -> BTreeSet<MutantId> {
+    let mut mutants_by_module: BTreeMap<&ModuleId, Vec<&MutantRecord>> = BTreeMap::new();
+    for mutant in &build.manifest.mutants {
+        mutants_by_module
+            .entry(&mutant.module)
+            .or_default()
+            .push(mutant);
+    }
+    let mut changed = BTreeSet::new();
+    for (module, mutants) in mutants_by_module {
+        let Some(changed_lines) = changes.of_file(module.path()) else {
+            continue;
+        };
+        let lines = SourceLines::new(&build.graph[module].text);
+        changed.extend(
+            mutants
+                .into_iter()
+                .filter(|mutant| {
+                    let last_byte = mutant.end_byte.saturating_sub(1).max(mutant.start_byte);
+                    let first_line = lines.line(mutant.start_byte);
+                    changed_lines.intersects(&(first_line..=lines.line(last_byte)))
+                })
+                .map(|mutant| MutantId(mutant.id)),
+        );
+    }
+    changed
+}
+
+fn canonical(output: &Path) -> Option<PathBuf> {
+    let output = std::path::absolute(output).ok()?;
+    let directory = fs::canonicalize(output.parent()?).ok()?;
+    Some(directory.join(output.file_name()?))
+}
+
+fn timed<T>(phase: &mut Duration, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = work();
+    *phase += started.elapsed();
+    result
+}
+
+fn write_report(results: &RunResults, times: PhaseTimes, path: &Path) -> io::Result<()> {
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    let mut file = BufWriter::new(File::create(path)?);
+    serde_json::to_writer(&mut file, &Report::new(results, times)?)?;
+    file.flush()
+}

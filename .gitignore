@@ -1,0 +1,10 @@
+target/
+node_modules/
+corpus/
+spikes/*/*
+!spikes/*/RESULT.md
+benchmarks/out/
+mutation-report.json
+.stryker-tmp/
+.DS_Store
+*.log

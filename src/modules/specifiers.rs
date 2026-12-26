@@ -1,0 +1,118 @@
+use oxc::ast::ast::{
+    CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierName,
+    IdentifierReference, ImportDeclaration, ImportExpression, ImportMeta, Program, StringLiteral,
+    TemplateElement,
+};
+use oxc::ast_visit::{VisitJs, walk_js};
+
+const CALLS_THAT_LOAD_A_MODULE: [&str; 4] = ["mock", "doMock", "importActual", "importMock"];
+const ENVIRONMENT_NAME: &str = "process";
+const NAMES_THAT_REACH_OUTSIDE: [&str; 13] = [
+    "fetch",
+    "WebSocket",
+    "EventSource",
+    "getBuiltinModule",
+    "binding",
+    "_linkedBinding",
+    "dlopen",
+    "loadEnvFile",
+    "getReport",
+    "availableMemory",
+    "constrainedMemory",
+    "hardwareConcurrency",
+    "toMatchFileSnapshot",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleReferences {
+    pub specifiers: Vec<String>,
+    pub has_computed_import: bool,
+    pub has_call_that_loads_a_module: bool,
+    pub uses_environment: bool,
+    pub name_that_reaches_outside: Option<&'static str>,
+}
+
+pub fn module_references(program: &Program<'_>) -> ModuleReferences {
+    let mut found = ModuleReferences::default();
+    found.visit_program(program);
+    found
+}
+
+impl ModuleReferences {
+    fn add_specifier(&mut self, source: &StringLiteral<'_>) {
+        if let Some(specifier) = source.value.as_str()
+            && !self.specifiers.iter().any(|known| known == specifier)
+        {
+            self.specifiers.push(specifier.into());
+        }
+    }
+
+    fn note_name(&mut self, name: &str) {
+        self.uses_environment |= name == ENVIRONMENT_NAME;
+        if let Some(outside) = NAMES_THAT_REACH_OUTSIDE
+            .into_iter()
+            .find(|outside| *outside == name)
+        {
+            self.name_that_reaches_outside.get_or_insert(outside);
+        }
+    }
+}
+
+impl<'a> VisitJs<'a> for ModuleReferences {
+    fn visit_import_declaration(&mut self, import: &ImportDeclaration<'a>) {
+        self.add_specifier(&import.source);
+        for specifier in import.specifiers.iter().flatten() {
+            self.visit_import_declaration_specifier(specifier);
+        }
+    }
+
+    fn visit_export_from_declaration(&mut self, export: &ExportFromDeclaration<'a>) {
+        self.add_specifier(&export.source);
+        self.visit_export_specifiers(&export.specifiers);
+    }
+
+    fn visit_export_all_declaration(&mut self, export: &ExportAllDeclaration<'a>) {
+        self.add_specifier(&export.source);
+    }
+
+    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+        match &import.source {
+            Expression::StringLiteral(source) => self.add_specifier(source),
+            _ => self.has_computed_import = true,
+        }
+        walk_js::walk_import_expression(self, import);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.has_call_that_loads_a_module |= call
+            .callee
+            .as_member_expression()
+            .and_then(|callee| callee.static_property_name())
+            .is_some_and(|name| CALLS_THAT_LOAD_A_MODULE.iter().any(|call| name == *call));
+        walk_js::walk_call_expression(self, call);
+    }
+
+    fn visit_import_meta(&mut self, _: &ImportMeta) {
+        self.uses_environment = true;
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        self.note_name(identifier.name.as_str());
+    }
+
+    fn visit_identifier_name(&mut self, identifier: &IdentifierName<'a>) {
+        self.note_name(identifier.name.as_str());
+    }
+
+    fn visit_template_element(&mut self, element: &TemplateElement<'a>) {
+        if let Some(text) = element.value.cooked.as_ref().and_then(|text| text.as_str()) {
+            self.note_name(text);
+        }
+    }
+
+    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+        if let Some(text) = literal.value.as_str() {
+            self.note_name(text);
+        }
+    }
+}

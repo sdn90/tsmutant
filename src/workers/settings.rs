@@ -1,0 +1,116 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::modules::manifest::ModuleId;
+use crate::workers::error::WorkerError;
+use crate::workers::files::HarnessFiles;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsFile {
+    test_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FastSettings {
+    pub test_files: Vec<PathBuf>,
+    pub project_refusal: Option<String>,
+    pub file_refusals: BTreeMap<PathBuf, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LoadedModules {
+    Modules { modules: Vec<ModuleId> },
+    Unknown,
+}
+
+#[derive(Debug)]
+pub struct StockSettings {
+    pub test_files: Vec<PathBuf>,
+    pub loads: StockLoads,
+}
+
+#[derive(Clone, Debug)]
+pub struct StockLoads {
+    pub has_setup_files: bool,
+    pub by_test_file: BTreeMap<PathBuf, LoadedModules>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StockSettingsFile {
+    test_files: Vec<PathBuf>,
+    imports: Vec<LoadedModules>,
+    has_setup_files: bool,
+}
+
+pub fn resolve_settings(
+    harness: &HarnessFiles,
+    project: &Path,
+    output: &Path,
+) -> Result<FastSettings, WorkerError> {
+    run_resolver(&harness.settings_resolver(), project, output, None)?;
+    read(output)
+}
+
+pub fn resolve_stock_settings(
+    harness: &HarnessFiles,
+    project: &Path,
+    output: &Path,
+    only: Option<&[&Path]>,
+) -> Result<StockSettings, WorkerError> {
+    run_resolver(&harness.stock_settings_resolver(), project, output, only)?;
+    let StockSettingsFile {
+        test_files,
+        imports,
+        has_setup_files,
+    } = read(output)?;
+    Ok(StockSettings {
+        loads: StockLoads {
+            has_setup_files,
+            by_test_file: test_files.iter().cloned().zip(imports).collect(),
+        },
+        test_files,
+    })
+}
+
+pub fn read_test_files(settings: &Path) -> Result<Vec<PathBuf>, WorkerError> {
+    read::<SettingsFile>(settings).map(|settings| settings.test_files)
+}
+
+fn run_resolver(
+    program: &Path,
+    project: &Path,
+    output: &Path,
+    only: Option<&[&Path]>,
+) -> Result<(), WorkerError> {
+    let mut resolver = Command::new("node");
+    resolver.arg(program).args([project, output]);
+    if let Some(test_files) = only {
+        let list = output.with_extension("test-files.json");
+        let text = serde_json::to_vec(test_files).expect("a module path is UTF-8");
+        fs::write(&list, text).map_err(|error| WorkerError::file(&list, error))?;
+        resolver.arg(list);
+    }
+    let finished = resolver
+        .current_dir(project)
+        .output()
+        .map_err(WorkerError::Launch)?;
+    if finished.status.success() {
+        return Ok(());
+    }
+    let errors = String::from_utf8_lossy(&finished.stderr);
+    Err(WorkerError::Settings(errors.into()))
+}
+
+fn read<Settings: DeserializeOwned>(path: &Path) -> Result<Settings, WorkerError> {
+    let text = fs::read_to_string(path).map_err(|error| WorkerError::file(path, error))?;
+    serde_json::from_str(&text).map_err(|error| WorkerError::Settings(error.to_string()))
+}

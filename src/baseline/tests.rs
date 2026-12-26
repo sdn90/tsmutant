@@ -1,0 +1,349 @@
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+
+use serde_json::{Value, json};
+
+use crate::baseline::cost::milliseconds;
+use crate::baseline::coverage::coverage_by_mutant;
+use crate::baseline::file::MeasuredFile;
+use crate::baseline::imports::{MutantsInImports, mutants_in_imports};
+use crate::baseline::run::{CompletedRun, ExclusionReason};
+use crate::baseline::time_sensitivity::TimeSensitivity;
+use crate::modules::manifest::{Manifest, MutantRange};
+use crate::mutants::id::MutantId;
+use crate::suite::file::TestFileId;
+use crate::verdict::{Coverage, CoveringSet, NeededFiles};
+use crate::workers::protocol::BaselineReply;
+
+const FIRST: TestFileId = TestFileId(0);
+const SECOND: TestFileId = TestFileId(1);
+
+fn mutant(number: u32) -> MutantId {
+    MutantId(NonZeroU32::new(number).unwrap())
+}
+
+pub fn passed(id: &str, reached: &[u32], differing: &[u32]) -> Value {
+    json!({
+        "id": id, "outcome": "passed", "wallMs": 1,
+        "reached": reached, "differing": differing, "steps": 0, "evaluations": 0, "timers": 0, "isTimeSensitive": false,
+    })
+}
+
+pub fn failed(id: &str, failed_in: &str, reached: &[u32]) -> Value {
+    json!({
+        "id": id, "outcome": "failed", "failedIn": failed_in, "message": "no", "wallMs": 1,
+        "reached": reached, "differing": reached, "steps": 0, "evaluations": 0, "timers": 0, "isTimeSensitive": false,
+    })
+}
+
+fn outside(reached: &[u32], differing: &[u32]) -> Value {
+    json!({ "reached": reached, "differing": differing, "steps": 0, "evaluations": 0, "timers": 0, "isTimeSensitive": false })
+}
+
+fn completed(tests: &[Value], outside_tests: &Value) -> Value {
+    json!({
+        "kind": "completed", "tests": tests, "outsideTests": outside_tests,
+        "concurrentGroups": [], "fileErrors": [],
+    })
+}
+
+pub fn reply(outcome: &Value, load_ms: f64, wall_ms: f64) -> BaselineReply {
+    serde_json::from_value(json!({
+        "request": 1, "outcome": outcome, "cpuMs": 0, "idleMs": 0,
+        "loadMs": load_ms, "wallMs": wall_ms,
+        "process": { "kind": "clean" },
+    }))
+    .unwrap()
+}
+
+pub fn run_of(tests: &[Value], outside_tests: &Value) -> CompletedRun {
+    CompletedRun::from_reply(reply(&completed(tests, outside_tests), 0.0, 0.0)).unwrap()
+}
+
+fn repeatable(tests: &[Value], outside_tests: &Value) -> MeasuredFile {
+    let run = run_of(tests, outside_tests);
+    MeasuredFile::from_two_runs(run.clone(), &run).unwrap()
+}
+
+fn coverage(
+    count: u32,
+    imports: &MutantsInImports,
+    files: impl IntoIterator<Item = (TestFileId, MeasuredFile)>,
+) -> Vec<Coverage> {
+    let measured = files.into_iter().collect();
+    coverage_by_mutant((1..=count).map(mutant), imports, &measured)
+        .into_values()
+        .collect()
+}
+
+fn needed(files: impl IntoIterator<Item = (TestFileId, CoveringSet)>) -> Coverage {
+    Coverage::Needed(NeededFiles::new(files.into_iter().collect()).unwrap())
+}
+
+fn subset(names: &[&str]) -> CoveringSet {
+    CoveringSet::Subset(names.iter().map(|&name| name.into()).collect())
+}
+
+#[test]
+fn reach_and_value_difference_choose_the_coverage() {
+    let file = repeatable(
+        &[
+            passed("a", &[2, 3], &[3]),
+            passed("b", &[2, 3], &[]),
+            passed("c", &[], &[]),
+        ],
+        &outside(&[], &[]),
+    );
+    assert_eq!(
+        coverage(3, &BTreeMap::new(), [(FIRST, file)]),
+        [
+            Coverage::NotReached,
+            Coverage::NeverDiffers,
+            needed([(FIRST, subset(&["a", "b"]))]),
+        ]
+    );
+}
+
+#[test]
+fn the_covering_set_is_the_whole_file_when_no_subset_is_enough() {
+    let file = repeatable(
+        &[
+            passed("a", &[1, 2, 3], &[1, 2]),
+            passed("b", &[2], &[]),
+            json!({ "id": "off", "outcome": "skipped" }),
+        ],
+        &outside(&[1, 3, 4], &[3, 4]),
+    );
+    let whole = needed([(FIRST, CoveringSet::Whole)]);
+    assert_eq!(
+        coverage(4, &BTreeMap::new(), [(FIRST, file)]),
+        vec![whole; 4]
+    );
+}
+
+#[test]
+fn only_files_in_which_the_value_differs_are_needed() {
+    let same = repeatable(
+        &[passed("a", &[1], &[]), passed("b", &[], &[])],
+        &outside(&[], &[]),
+    );
+    let differs = repeatable(
+        &[passed("a", &[1], &[1]), passed("b", &[], &[])],
+        &outside(&[], &[]),
+    );
+    assert_eq!(
+        coverage(1, &BTreeMap::new(), [(FIRST, same), (SECOND, differs)]),
+        [needed([(SECOND, subset(&["a"]))])]
+    );
+}
+
+#[test]
+fn a_file_with_two_different_runs_is_needed_for_each_imported_mutant() {
+    let first = run_of(&[passed("a", &[1], &[1])], &outside(&[], &[]));
+    let second = run_of(&[passed("a", &[], &[])], &outside(&[], &[]));
+    let flaky = MeasuredFile::from_two_runs(first, &second).unwrap();
+    let stable = repeatable(
+        &[passed("a", &[4], &[]), passed("b", &[1], &[1])],
+        &outside(&[], &[]),
+    );
+    let number = |number| NonZeroU32::new(number).unwrap();
+    let imports = BTreeMap::from([(
+        FIRST,
+        vec![MutantRange {
+            first: number(2),
+            count: number(2),
+        }],
+    )]);
+    let whole = || needed([(FIRST, CoveringSet::Whole)]);
+    assert_eq!(
+        coverage(4, &imports, [(FIRST, flaky), (SECOND, stable)]),
+        [
+            needed([(SECOND, subset(&["b"]))]),
+            whole(),
+            whole(),
+            Coverage::NeverDiffers
+        ]
+    );
+}
+
+#[test]
+fn two_runs_that_differ_only_in_cost_are_repeatable_and_keep_the_largest_costs() {
+    let run = |test_ms: f64, load_ms: f64, evaluations: u64| {
+        let mut test = passed("a", &[1], &[1]);
+        test["wallMs"] = json!(test_ms);
+        test["evaluations"] = json!(evaluations);
+        let outcome = completed(&[test], &outside(&[], &[]));
+        CompletedRun::from_reply(reply(&outcome, load_ms, load_ms + test_ms)).unwrap()
+    };
+    let measured = MeasuredFile::from_two_runs(run(30.0, 5.0, 2), &run(10.0, 7.0, 3)).unwrap();
+    assert!(matches!(measured, MeasuredFile::Repeatable(_)));
+    assert_eq!(measured.cost().wall, milliseconds(37.0));
+    assert_eq!(measured.cost().steps, 3);
+}
+
+#[test]
+fn runs_with_other_steps_tests_or_values_are_not_repeatable() {
+    let nothing = outside(&[], &[]);
+    let base = run_of(&[passed("a", &[1], &[1])], &nothing);
+    let mut more_steps = passed("a", &[1], &[1]);
+    more_steps["steps"] = json!(1);
+    for other in [
+        run_of(&[more_steps], &nothing),
+        run_of(&[passed("a", &[1], &[])], &nothing),
+        run_of(&[passed("b", &[1], &[1])], &nothing),
+        run_of(&[passed("a", &[1], &[1])], &outside(&[1], &[])),
+        run_of(
+            &[
+                passed("a", &[1], &[1]),
+                json!({ "id": "b", "outcome": "skipped" }),
+            ],
+            &nothing,
+        ),
+    ] {
+        let measured = MeasuredFile::from_two_runs(base.clone(), &other).unwrap();
+        assert!(
+            matches!(measured, MeasuredFile::Unrepeatable { .. }),
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_is_unsupported_or_fails_is_excluded_with_its_reason() {
+    let mut file_error = completed(&[passed("a", &[], &[])], &outside(&[], &[]));
+    file_error["fileErrors"] = json!(["bad hook"]);
+    for (outcome, expected) in [
+        (
+            json!({ "kind": "unsupported", "reason": "vi.mock" }),
+            ExclusionReason::Unsupported("vi.mock".into()),
+        ),
+        (
+            completed(
+                &[passed("b", &[], &[]), failed("a", "outside-body", &[])],
+                &outside(&[], &[]),
+            ),
+            ExclusionReason::FailingOutsideBody {
+                test: "a".into(),
+                message: "no".into(),
+            },
+        ),
+        (file_error, ExclusionReason::FailingFile("bad hook".into())),
+    ] {
+        let run = CompletedRun::from_reply(reply(&outcome, 0.0, 0.0));
+        assert_eq!(run, Err(expected));
+    }
+}
+
+#[test]
+fn a_test_whose_body_fails_keeps_its_reach_and_is_known_to_fail() {
+    let file = repeatable(
+        &[
+            failed("a", "body", &[1, 2]),
+            passed("b", &[2], &[2]),
+            passed("c", &[], &[]),
+        ],
+        &outside(&[], &[]),
+    );
+    assert_eq!(
+        *file.known_failures(),
+        BTreeMap::from([("a".into(), "no".into())])
+    );
+    assert_eq!(
+        coverage(2, &BTreeMap::new(), [(FIRST, file)]),
+        [
+            needed([(FIRST, subset(&["a"]))]),
+            needed([(FIRST, subset(&["a", "b"]))]),
+        ]
+    );
+}
+
+#[test]
+fn a_test_that_fails_in_only_one_of_two_runs_excludes_its_file() {
+    let run = |a: Value| run_of(&[a, failed("always", "body", &[])], &outside(&[], &[]));
+    let red = || run(failed("a", "body", &[]));
+    let green = || run(passed("a", &[], &[]));
+    for (first, second) in [(red(), green()), (green(), red())] {
+        assert_eq!(
+            MeasuredFile::from_two_runs(first, &second),
+            Err(ExclusionReason::UnrepeatableFailure {
+                test: "a".into(),
+                message: "no".into(),
+            })
+        );
+    }
+}
+
+#[test]
+fn two_runs_with_other_paths_and_the_same_failures_keep_the_known_failures() {
+    let run = |reached: &[u32]| {
+        let tests = [failed("a", "body", &[]), passed("b", reached, &[])];
+        run_of(&tests, &outside(&[], &[]))
+    };
+    let measured = MeasuredFile::from_two_runs(run(&[1]), &run(&[])).unwrap();
+    assert!(matches!(measured, MeasuredFile::Unrepeatable { .. }));
+    assert!(measured.known_failures().keys().eq([&"a".into()]));
+}
+
+#[test]
+fn a_test_file_has_the_mutants_of_all_modules_below_it() {
+    let module = |id: &str, dependencies: Value, mutants: Value| {
+        json!({
+            "id": id, "baseline": "", "mutant": "",
+            "dependencies": dependencies, "mutants": mutants,
+        })
+    };
+    let import = |id: &str| json!({ "specifier": id, "module": id });
+    let manifest: Manifest = serde_json::from_value(json!({
+        "root": "/",
+        "modules": [
+            module("/a.spec.ts", json!([import("/index.ts")]), Value::Null),
+            module("/index.ts", json!([import("/a.ts")]), Value::Null),
+            module(
+                "/a.ts",
+                json!([import("/index.ts"), { "specifier": "fs", "builtin": "node:fs" }]),
+                json!({ "first": 1, "count": 2 }),
+            ),
+            module("/b.ts", json!([]), json!({ "first": 3, "count": 1 })),
+            module("/c.spec.ts", json!([]), Value::Null),
+        ],
+        "testFiles": [{ "id": 0, "module": "/a.spec.ts" }, { "id": 1, "module": "/c.spec.ts" }],
+        "mutants": [],
+    }))
+    .unwrap();
+    let first_module = manifest.modules[2].mutants.unwrap();
+    assert_eq!(
+        mutants_in_imports(&manifest),
+        BTreeMap::from([(FIRST, vec![first_module])])
+    );
+}
+
+#[test]
+fn work_that_is_time_sensitive_in_one_of_two_runs_makes_its_failures_suspect() {
+    let run = |sensitive: &[&str], steps: u64| {
+        let marked = |name: &str, mut reach: Value| {
+            reach["isTimeSensitive"] = json!(sensitive.contains(&name));
+            reach
+        };
+        let mut tests = ["a", "b", "c"].map(|name| marked(name, passed(name, &[], &[])));
+        tests[0]["steps"] = json!(steps);
+        run_of(&tests, &marked("outside", outside(&[], &[])))
+    };
+    let steady = |names: &[&str]| TimeSensitivity::EverywhereExcept {
+        steady_tests: names.iter().map(|&name| name.into()).collect(),
+    };
+    for (first, second, expected) in [
+        (&[][..], &[][..], TimeSensitivity::Nowhere),
+        (&["a"], &[], steady(&["b", "c"])),
+        (&[], &["a"], steady(&["b", "c"])),
+        (&["a"], &["b"], steady(&["c"])),
+        (&["outside"], &[], steady(&["a", "b", "c"])),
+    ] {
+        for steps_of_second in [0, 1] {
+            let second = run(second, steps_of_second);
+            let file = MeasuredFile::from_two_runs(run(first, 0), &second).unwrap();
+            let is_repeatable = matches!(file, MeasuredFile::Repeatable(_));
+            assert_eq!(is_repeatable, steps_of_second == 0);
+            assert_eq!(file.time_sensitivity(), expected);
+        }
+    }
+}

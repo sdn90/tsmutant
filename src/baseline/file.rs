@@ -1,0 +1,153 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::baseline::cost::{ProcessorUse, RunCost, RunCounts};
+use crate::baseline::routes::files_with_known_failures;
+use crate::baseline::run::{CompletedRun, ExclusionReason, KnownFailures};
+use crate::baseline::time_sensitivity::TimeSensitivity;
+use crate::suite::file::{TestFileId, TestName};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeasuredFile {
+    Repeatable(CompletedRun),
+    Unrepeatable {
+        tests: Vec<TestName>,
+        known_failures: KnownFailures,
+        cost: RunCost,
+        processor_use: ProcessorUse,
+        time_sensitivity: TimeSensitivity,
+    },
+}
+
+impl MeasuredFile {
+    pub fn from_two_runs(
+        first: CompletedRun,
+        second: &CompletedRun,
+    ) -> Result<Self, ExclusionReason> {
+        let unrepeatable_failure = first
+            .failure_missing_in(second)
+            .or_else(|| second.failure_missing_in(&first));
+        if let Some(reason) = unrepeatable_failure {
+            return Err(reason);
+        }
+        Ok(if first.behaves_like(second) {
+            Self::Repeatable(first.widened_to(second))
+        } else {
+            Self::Unrepeatable {
+                cost: first.cost().largest(second.cost()),
+                processor_use: first.processor_use,
+                time_sensitivity: first.time_sensitivity().join(second.time_sensitivity()),
+                tests: first.tests.into_keys().collect(),
+                known_failures: first.known_failures,
+            }
+        })
+    }
+
+    pub fn known_failures(&self) -> &KnownFailures {
+        match self {
+            Self::Repeatable(run) => &run.known_failures,
+            Self::Unrepeatable { known_failures, .. } => known_failures,
+        }
+    }
+
+    pub fn time_sensitivity(&self) -> TimeSensitivity {
+        match self {
+            Self::Repeatable(run) => run.time_sensitivity(),
+            Self::Unrepeatable {
+                time_sensitivity, ..
+            } => time_sensitivity.clone(),
+        }
+    }
+
+    pub fn reached_mutants(&self) -> usize {
+        match self {
+            Self::Repeatable(run) => run.reached_mutants,
+            Self::Unrepeatable { .. } => usize::MAX,
+        }
+    }
+
+    pub fn processor_use(&self) -> ProcessorUse {
+        match self {
+            Self::Repeatable(run) => run.processor_use,
+            Self::Unrepeatable { processor_use, .. } => *processor_use,
+        }
+    }
+
+    pub fn cost(&self) -> RunCost {
+        match self {
+            Self::Repeatable(run) => run.cost(),
+            Self::Unrepeatable { cost, .. } => *cost,
+        }
+    }
+
+    pub fn cost_of(&self, tests: &[TestName]) -> RunCost {
+        match self {
+            Self::Repeatable(run) => run.cost_of(tests),
+            Self::Unrepeatable { cost, .. } => *cost,
+        }
+    }
+
+    pub fn counts(&self) -> RunCounts {
+        match self {
+            Self::Repeatable(run) => run.counts_of(run.tests.keys()),
+            Self::Unrepeatable { cost, .. } => RunCounts::outside_tests(*cost),
+        }
+    }
+
+    pub fn counts_of(&self, tests: &[TestName]) -> RunCounts {
+        match self {
+            Self::Repeatable(run) => run.counts_of(tests),
+            Self::Unrepeatable { cost, .. } => RunCounts::outside_tests(*cost),
+        }
+    }
+
+    pub fn tests(&self) -> Vec<&TestName> {
+        match self {
+            Self::Repeatable(run) => run.tests.keys().collect(),
+            Self::Unrepeatable { tests, .. } => tests.iter().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Baseline {
+    pub measured: BTreeMap<TestFileId, MeasuredFile>,
+    pub excluded: BTreeMap<TestFileId, ExclusionReason>,
+    pub interrupted: BTreeSet<TestFileId>,
+}
+
+impl Baseline {
+    pub fn joined_with(mut self, other: Self) -> Self {
+        self.measured.extend(other.measured);
+        self.excluded.extend(other.excluded);
+        self.interrupted.extend(other.interrupted);
+        self
+    }
+
+    pub fn files_with_known_failures(&self) -> impl Iterator<Item = (TestFileId, &KnownFailures)> {
+        files_with_known_failures(&self.measured)
+    }
+
+    pub fn incomplete_files(&self) -> impl Iterator<Item = TestFileId> {
+        let kept = self.files_with_known_failures().map(|(file, _)| file);
+        self.excluded.keys().copied().chain(kept)
+    }
+
+    pub fn has(&self, file: TestFileId) -> bool {
+        self.measured.contains_key(&file) || self.excluded.contains_key(&file)
+    }
+
+    pub fn take_files(&mut self, is_taken: impl Fn(TestFileId) -> bool) -> Self {
+        let is_taken = |file: &TestFileId| is_taken(*file);
+        Self {
+            measured: self
+                .measured
+                .extract_if(.., |file, _| is_taken(file))
+                .collect(),
+            excluded: self
+                .excluded
+                .extract_if(.., |file, _| is_taken(file))
+                .collect(),
+            interrupted: self.interrupted.extract_if(.., is_taken).collect(),
+        }
+    }
+}

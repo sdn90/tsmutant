@@ -1,0 +1,421 @@
+use std::io::{self, Write};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::thread::{self, available_parallelism};
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use globset::{Glob, GlobBuilder};
+
+use crate::differential::command::compare_reports;
+use crate::differential::error::DifferentialError;
+use crate::differential::print::Comparison;
+use crate::modules::build::build_project;
+use crate::modules::discovery::{SourceFiles, find_source_files};
+use crate::modules::error::BuildError;
+use crate::modules::instrumented_source::write_instrumented_source;
+use crate::modules::numbering::list_mutants;
+use crate::modules::project::ProjectRoot;
+use crate::oracle::error::OracleError;
+use crate::oracle::interrupt::Interrupt;
+use crate::oracle::report::OracleReport;
+use crate::oracle::request::{MutantSelection, OracleRequest};
+use crate::oracle::run::run_oracle;
+use crate::run::{RunError, RunRequest, run_project};
+use crate::workers::run_loop::LoopChoice;
+use crate::workers::settings::read_test_files;
+
+const DEFAULT_CACHE: &str = "node_modules/.cache/tsmutant";
+
+#[derive(Parser)]
+#[command(version, about = "Mutation tester for TypeScript")]
+struct Arguments {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(about = "Write all project modules, with all mutants, to a build directory")]
+    Build(BuildArguments),
+    #[command(
+        about = "Write the instrumented source of each project module, for the Vite pipeline of the project"
+    )]
+    Instrument(BuildArguments),
+    #[command(about = "Test each mutant of the project and write a report")]
+    Run {
+        #[command(flatten)]
+        selection: Selection,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Number of lanes that do processor work. Default: the number of cores. Up to 2 more for each one run the tests that mostly sleep"
+        )]
+        jobs: Option<NonZeroUsize>,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = LoopChoice::Auto,
+            help = "What runs the test files"
+        )]
+        run_loop: LoopChoice,
+        #[arg(
+            long,
+            value_name = "FILE",
+            default_value = "mutation-report.json",
+            help = "Report file, in the mutation-testing-report-schema format"
+        )]
+        report: PathBuf,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Also write the time and the end of each evidence run, one JSON object on each line"
+        )]
+        trace: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "REVISION",
+            help = "Test only the mutants in lines that differ from this git revision, new files included"
+        )]
+        diff: Option<String>,
+        #[command(flatten)]
+        cache: CacheArguments,
+    },
+    #[command(about = "Print the mutant list as JSON")]
+    Mutants {
+        #[command(flatten)]
+        selection: Selection,
+    },
+    #[command(about = "Test each mutant as plain source text with stock vitest")]
+    Oracle(OracleArguments),
+    #[command(about = "Check the verdicts of a run against reports of the oracle")]
+    Compare(CompareArguments),
+}
+
+#[derive(Args)]
+struct BuildArguments {
+    #[command(flatten)]
+    selection: Selection,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Build directory to create or replace"
+    )]
+    out: PathBuf,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Settings of the project, with its test files. Without it, the test files follow the default pattern of vitest"
+    )]
+    settings: Option<PathBuf>,
+}
+
+struct BuildRequest {
+    root: ProjectRoot,
+    files: SourceFiles,
+    out: PathBuf,
+}
+
+impl BuildArguments {
+    fn request(&self) -> Result<BuildRequest, CommandError> {
+        let out =
+            std::path::absolute(&self.out).map_err(|error| BuildError::file(&self.out, error))?;
+        let (root, mut files) = self.selection.find(Some(&out))?;
+        if let Some(settings) = &self.settings {
+            files = files.with_test_files(read_test_files(settings).map_err(RunError::from)?)?;
+        }
+        Ok(BuildRequest { root, files, out })
+    }
+}
+
+#[derive(Args)]
+struct CacheArguments {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Directory for results that a later run can reuse. Default: node_modules/.cache/tsmutant in the project"
+    )]
+    cache: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "cache",
+        help = "Run each test again, and do not keep the results"
+    )]
+    no_cache: bool,
+}
+
+impl CacheArguments {
+    fn directory(self, project: &ProjectRoot) -> Result<Option<PathBuf>, BuildError> {
+        match self {
+            Self { no_cache: true, .. } => Ok(None),
+            Self {
+                cache: Some(directory),
+                ..
+            } => std::path::absolute(&directory)
+                .map(Some)
+                .map_err(|error| BuildError::file(&directory, error)),
+            Self { cache: None, .. } => Ok(Some(project.path().join(DEFAULT_CACHE))),
+        }
+    }
+}
+
+#[derive(Args)]
+struct CompareArguments {
+    #[command(flatten)]
+    selection: Selection,
+    #[arg(long, value_name = "FILE", help = "Report of tsmutant run")]
+    run: PathBuf,
+    #[arg(
+        long,
+        value_name = "FILE",
+        required = true,
+        help = "Report of tsmutant oracle. Can repeat. The last report of a mutant counts"
+    )]
+    oracle: Vec<PathBuf>,
+    #[command(flatten)]
+    limits: OracleLimits,
+}
+
+#[derive(Args)]
+struct OracleLimits {
+    #[arg(
+        long,
+        value_name = "COUNT",
+        help = "Mutants to test at the same time. They share the cores. The default is half of the cores"
+    )]
+    jobs: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value = "60",
+        help = "Time without progress in a test file after which vitest is stopped"
+    )]
+    limit: NonZeroU64,
+}
+
+impl OracleLimits {
+    fn request(&self, mutate: &[Glob], selection: MutantSelection) -> OracleRequest {
+        OracleRequest {
+            mutate: mutate.into(),
+            selection,
+            jobs: self.jobs.unwrap_or_else(half_of_the_cores),
+            limit: Duration::from_secs(self.limit.get()),
+        }
+    }
+}
+
+#[derive(Args)]
+struct OracleArguments {
+    #[command(flatten)]
+    selection: Selection,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Report to write, in JSON Lines format: the run, then one line for each finished mutant"
+    )]
+    out: PathBuf,
+    #[command(flatten)]
+    mutants: MutantArguments,
+    #[arg(
+        long,
+        value_name = "SEED",
+        default_value_t = 0,
+        help = "Seed of --sample"
+    )]
+    seed: u64,
+    #[command(flatten)]
+    limits: OracleLimits,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct MutantArguments {
+    #[arg(long, help = "Test all mutants")]
+    all: bool,
+    #[arg(
+        long,
+        value_name = "NUMBERS",
+        value_delimiter = ',',
+        help = "Test the mutants with these numbers"
+    )]
+    mutants: Vec<NonZeroU32>,
+    #[arg(long, value_name = "COUNT", help = "Test a random sample of mutants")]
+    sample: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Run only named tests: JSON list of { mutant, testFile, tests }"
+    )]
+    named_tests: Option<PathBuf>,
+}
+
+impl OracleArguments {
+    fn request(&self) -> Result<OracleRequest, OracleError> {
+        let mutants = &self.mutants;
+        let selection = if let Some(path) = &mutants.named_tests {
+            MutantSelection::read_named_tests(path)?
+        } else if let Some(size) = mutants.sample {
+            MutantSelection::Sample {
+                size: size.get(),
+                seed: self.seed,
+            }
+        } else if mutants.all {
+            MutantSelection::All
+        } else {
+            MutantSelection::Numbers(mutants.mutants.iter().copied().collect())
+        };
+        Ok(self.limits.request(&self.selection.mutate, selection))
+    }
+}
+
+fn half_of_the_cores() -> NonZeroUsize {
+    let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    NonZeroUsize::new(cores / 2).unwrap_or(NonZeroUsize::MIN)
+}
+
+#[derive(Args)]
+struct Selection {
+    #[arg(help = "Project directory")]
+    project: PathBuf,
+    #[arg(
+        long,
+        value_name = "GLOB",
+        value_parser = parse_glob,
+        default_value = "src/**",
+        help = "Source files to mutate, relative to the project. Can repeat"
+    )]
+    mutate: Vec<Glob>,
+}
+
+impl Selection {
+    fn find(&self, out: Option<&Path>) -> Result<(ProjectRoot, SourceFiles), BuildError> {
+        let root = ProjectRoot::open(&self.project)?;
+        let files = find_source_files(&root, &self.mutate, out)?;
+        Ok((root, files))
+    }
+}
+
+fn parse_glob(text: &str) -> Result<Glob, globset::Error> {
+    GlobBuilder::new(text).literal_separator(true).build()
+}
+
+pub fn run() -> ExitCode {
+    match execute(Arguments::parse().command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(command: Command) -> Result<(), CommandError> {
+    let mut stdout = io::stdout().lock();
+    match command {
+        Command::Build(arguments) => {
+            let BuildRequest { root, files, out } = arguments.request()?;
+            let manifest = build_project(&root, &files, &out)?.manifest;
+            writeln!(
+                stdout,
+                "{} modules, {} test files, {} mutants in {}",
+                manifest.modules.len(),
+                manifest.test_files.len(),
+                manifest.mutants.len(),
+                out.display()
+            )
+        }
+        Command::Instrument(arguments) => {
+            let BuildRequest { root, files, out } = arguments.request()?;
+            let instrumented = write_instrumented_source(&root, &files, &out)?;
+            writeln!(
+                stdout,
+                "{} modules, {} modules that do not parse, {} mutants in {}",
+                instrumented.modules.len(),
+                instrumented.unparsed_modules.len(),
+                instrumented.mutants.len(),
+                out.display()
+            )
+        }
+        Command::Run {
+            selection,
+            jobs,
+            run_loop,
+            report,
+            trace,
+            diff,
+            cache,
+        } => {
+            let jobs = jobs
+                .or_else(|| available_parallelism().ok())
+                .unwrap_or(NonZeroUsize::MIN);
+            let project = ProjectRoot::open(&selection.project)?;
+            let cache = cache.directory(&project)?;
+            let request = RunRequest {
+                mutate: &selection.mutate,
+                run_loop,
+                jobs,
+                report: &report,
+                trace: trace.as_deref(),
+                cache: cache.as_deref(),
+                changed_since: diff.as_deref(),
+            };
+            let finished = run_project(&project, &request)?;
+            writeln!(stdout, "{}report: {}", finished.summary(), report.display())
+        }
+        Command::Mutants { selection } => {
+            let (_, files) = selection.find(None)?;
+            let mutants = list_mutants(&files)?;
+            serde_json::to_writer_pretty(&mut stdout, &mutants)
+                .map_err(io::Error::from)
+                .and_then(|()| writeln!(stdout))
+        }
+        Command::Oracle(arguments) => {
+            let report = write_oracle_report(&arguments)?;
+            writeln!(stdout, "{}", report.summary())
+        }
+        Command::Compare(arguments) => {
+            write!(stdout, "{}", compare_with_oracle(&arguments)?)
+        }
+    }
+    .map_err(CommandError::Output)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CommandError {
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    Run(#[from] RunError),
+    #[error(transparent)]
+    Oracle(#[from] OracleError),
+    #[error(transparent)]
+    Differential(#[from] DifferentialError),
+    #[error("standard output: {0}")]
+    Output(io::Error),
+}
+
+fn write_oracle_report(arguments: &OracleArguments) -> Result<OracleReport, OracleError> {
+    let out = std::path::absolute(&arguments.out)
+        .map_err(|error| OracleError::file(&arguments.out, error))?;
+    if let Some(directory) = out.parent().filter(|directory| !directory.is_dir()) {
+        return Err(BuildError::NotADirectory(directory.into()).into());
+    }
+    let request = arguments.request()?;
+    let root = ProjectRoot::open(&arguments.selection.project)?;
+    run_oracle(&root, &request, &interrupt_on_signals()?, Some(&out))
+}
+
+fn interrupt_on_signals() -> Result<Interrupt, OracleError> {
+    Interrupt::on_signals().map_err(|error| OracleError::file(Path::new("signal handler"), error))
+}
+
+fn compare_with_oracle(arguments: &CompareArguments) -> Result<Comparison, DifferentialError> {
+    let Selection { project, mutate } = &arguments.selection;
+    let root = ProjectRoot::open(project).map_err(OracleError::from)?;
+    compare_reports(root.path(), &arguments.run, &arguments.oracle, |requests| {
+        let selection = MutantSelection::NamedTests(requests);
+        let request = arguments.limits.request(mutate, selection);
+        run_oracle(&root, &request, &interrupt_on_signals()?, None)
+    })
+}

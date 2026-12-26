@@ -1,0 +1,257 @@
+import { join } from 'node:path';
+
+import type { BuildKind } from '../build/manifest.ts';
+import type {
+  BaselineCommand,
+  BaselineOutcome,
+  BaselineReply,
+  CompletedBaseline,
+  EvidenceCommand,
+  EvidenceOutcome,
+  EvidenceReply,
+  ProcessState,
+  TestId,
+} from '../protocol.ts';
+import { combine, reachNothing } from '../run/baseline.ts';
+import type { BaselineSwitch } from '../run/switch.ts';
+import { StockInstance } from './instance.ts';
+import type { FileRun, RunLimits } from './instance.ts';
+import { stockPathPlugins } from './plugin/plugin.ts';
+import type { RunPlan } from './run/plan.ts';
+import { onErrorOutput, StepOverrun } from './step-overrun.ts';
+
+export interface LaneFiles {
+  readonly root: string;
+  readonly testFiles: ReadonlyMap<number, string>;
+  readonly instrumentedSource: string;
+  readonly cacheDirectory: string;
+  readonly firstBaselineLimits?: RunLimits;
+}
+
+interface Cost {
+  readonly cpuMs: number;
+  readonly loadMs: number;
+  readonly wallMs: number;
+}
+
+const loadGraceMs = 20_000;
+const defaultFirstBaselineLimits: RunLimits = { loadMs: 30_000, testsMs: 120_000 };
+
+const noCost: Cost = { cpuMs: 0, loadMs: 0, wallMs: 0 };
+const clean: ProcessState = { kind: 'clean' };
+const stuck: ProcessState = { kind: 'dirty', reasons: ['vitest did not end a stopped run'] };
+const nothing: CompletedBaseline = {
+  kind: 'completed',
+  tests: [],
+  outsideTests: reachNothing,
+  concurrentGroups: [],
+  fileErrors: [],
+};
+
+const cpuTimeOf = (run: FileRun, laneMs: number): number => {
+  if (run.kind !== 'reported') return laneMs;
+  const { processor } = run.report;
+  if (processor.kind === 'unknown') return Math.max(laneMs, run.wallMs);
+  return laneMs + (processor.processId === process.pid ? 0 : processor.cpuMs);
+};
+
+const addCost = (cost: Cost, run: FileRun, laneCpu: NodeJS.CpuUsage): Cost => {
+  const laneMs = (laneCpu.user + laneCpu.system) / 1000;
+  return {
+    cpuMs: cost.cpuMs + cpuTimeOf(run, laneMs),
+    loadMs: cost.loadMs + (run.kind === 'reported' ? run.loadMs : 0),
+    wallMs: cost.wallMs + run.wallMs,
+  };
+};
+
+const processorUse = ({ cpuMs, loadMs, wallMs }: Cost) => ({
+  cpuMs,
+  idleMs: Math.max(0, wallMs - loadMs - cpuMs),
+  loadMs,
+  wallMs,
+});
+
+const joined = (left: CompletedBaseline, right: CompletedBaseline): CompletedBaseline => ({
+  kind: 'completed',
+  tests: [...left.tests, ...right.tests],
+  outsideTests: combine(left.outsideTests, right.outsideTests),
+  concurrentGroups: [...left.concurrentGroups, ...right.concurrentGroups],
+  fileErrors: [...left.fileErrors, ...right.fileErrors],
+});
+
+const reachesMutantsInGlobalSetup = (): boolean => {
+  const { __tsmutant: mutantSwitch } = globalThis as { __tsmutant?: BaselineSwitch };
+  return mutantSwitch !== undefined && mutantSwitch.evaluations > 0;
+};
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
+type Attempt<Outcome> = {
+  readonly outcome: Outcome;
+  readonly cost: Cost;
+  readonly process: ProcessState;
+};
+
+export class StockLane {
+  readonly #files: LaneFiles;
+  #overrun: StepOverrun | undefined;
+  #current: { readonly build: BuildKind; readonly instance: StockInstance } | undefined;
+
+  constructor(files: LaneFiles) {
+    this.#files = files;
+    onErrorOutput((output) => this.#overrun?.read(output));
+  }
+
+  async open(build: BuildKind): Promise<StockInstance> {
+    if (this.#current?.build === build) return this.#current.instance;
+    await this.close();
+    const { root, instrumentedSource, cacheDirectory } = this.#files;
+    const plugins = stockPathPlugins({
+      instrumentedSource,
+      build,
+      cacheDirectory: join(cacheDirectory, build),
+    });
+    const instance = await StockInstance.open(root, plugins);
+    this.#current = { build, instance };
+    return instance;
+  }
+
+  async baseline({ request, file }: BaselineCommand): Promise<BaselineReply> {
+    const { outcome, cost, process } = await this.#attempt<BaselineOutcome>(() =>
+      this.#measure(this.#testFile(file)),
+    );
+    return { kind: 'baseline', request, outcome, ...processorUse(cost), process };
+  }
+
+  async evidence(command: EvidenceCommand): Promise<EvidenceReply> {
+    let steps = 0;
+    const { outcome, cost, process } = await this.#attempt<EvidenceOutcome>(async () => {
+      const result = await this.#judge(this.#testFile(command.file), command);
+      steps = result.steps;
+      return result;
+    });
+    const { request } = command;
+    return { kind: 'evidence', request, outcome, steps, timers: 0, ...processorUse(cost), process };
+  }
+
+  async #attempt<Outcome>(
+    work: () => Promise<Attempt<Outcome>>,
+  ): Promise<Attempt<Outcome | { readonly kind: 'unsupported'; readonly reason: string }>> {
+    try {
+      return await work();
+    } catch (error) {
+      await this.close();
+      const outcome = { kind: 'unsupported', reason: messageOf(error) } as const;
+      return { outcome, cost: noCost, process: clean };
+    }
+  }
+
+  async #measure(testFile: string): Promise<Attempt<BaselineOutcome>> {
+    const instance = await this.open('baseline');
+    const limits = this.#files.firstBaselineLimits ?? defaultFirstBaselineLimits;
+    let cost = noCost;
+    let outcome = nothing;
+    const earlierTests: TestId[] = [];
+    const projects = instance.projectsOf(testFile);
+    for (const [index, project] of projects.entries()) {
+      const isLastProject = index === projects.length - 1;
+      const plan: RunPlan = { kind: 'baseline', earlierTests, isLastProject };
+      const laneCpu = process.cpuUsage();
+      const first = await instance.run(project, testFile, plan, limits);
+      const isBlocked = first.kind === 'stopped' && first.vitest === 'usable';
+      const run = isBlocked ? await instance.run(project, testFile, plan, undefined) : first;
+      cost = addCost(cost, run, process.cpuUsage(laneCpu));
+      if (run.kind === 'stopped') {
+        const { loadMs, testsMs } = limits;
+        const reason = `no end in ${loadMs} ms of load and ${testsMs} ms of tests, and vitest did not stop the run`;
+        return { outcome: { kind: 'unsupported', reason }, cost, process: stuck };
+      }
+      if (run.kind === 'lost') {
+        return { outcome: { ...outcome, fileErrors: [run.message] }, cost, process: clean };
+      }
+      if (run.report.kind !== 'baseline') throw new Error('The report is not of a baseline run');
+      const { tests } = run.report;
+      const fileErrors = run.unhandledErrors.map((message) => `Unhandled error: ${message}`);
+      outcome = joined(joined(outcome, run.report.outcome), { ...nothing, fileErrors });
+      earlierTests.push(...tests);
+    }
+    if (reachesMutantsInGlobalSetup()) {
+      const reason = 'a globalSetup file reaches mutants, and it runs one time for all mutants';
+      return { outcome: { kind: 'unsupported', reason }, cost, process: clean };
+    }
+    return { outcome, cost, process: clean };
+  }
+
+  async #judge(
+    testFile: string,
+    { mutant, selection, knownFailing, stepBudget, wallClockLimitMs }: EvidenceCommand,
+  ): Promise<Attempt<EvidenceOutcome> & { readonly steps: number }> {
+    const instance = await this.open('mutant');
+    const overrun = new StepOverrun();
+    this.#overrun = overrun;
+    let cost = noCost;
+    let steps = 0;
+    const earlierTests: TestId[] = [];
+    const projects = instance.projectsOf(testFile);
+    for (const [index, project] of projects.entries()) {
+      const plan: RunPlan = {
+        kind: 'evidence',
+        mutant: mutant ?? 0,
+        selection,
+        knownFailing,
+        stepBudget,
+        overrunSignal: overrun.signal,
+        earlierTests,
+        isLastProject: index === projects.length - 1,
+      };
+      const attempt = async (): Promise<FileRun> => {
+        const laneCpu = process.cpuUsage();
+        const limitMs = Math.max(1, wallClockLimitMs - cost.wallMs);
+        const limits = { loadMs: limitMs + loadGraceMs, testsMs: limitMs };
+        const run = await instance.run(project, testFile, plan, limits);
+        cost = addCost(cost, run, process.cpuUsage(laneCpu));
+        return run;
+      };
+      const first = await attempt();
+      const run = first.kind === 'lost' ? await attempt() : first;
+      const end = (outcome: EvidenceOutcome, state = clean) => ({
+        outcome,
+        cost,
+        steps,
+        process: state,
+      });
+      if (run.kind === 'stopped') {
+        const limit = overrun.isSeen ? 'steps' : 'wall-clock';
+        const outcome = { kind: 'over-budget', limit } as const;
+        return end(outcome, run.vitest === 'stuck' ? stuck : clean);
+      }
+      if (run.kind === 'lost') return end({ kind: 'failed', test: null, message: run.message });
+      if (run.report.kind !== 'evidence') throw new Error('The report is not of an evidence run');
+      const { outcome, tests } = run.report;
+      steps += run.report.steps;
+      if (outcome.kind !== 'passed') return end(outcome);
+      const [unhandled] = run.unhandledErrors;
+      if (unhandled?.startsWith('StepBudgetExceeded: ')) {
+        return end({ kind: 'over-budget', limit: 'steps' });
+      }
+      if (unhandled !== undefined) {
+        return end({ kind: 'failed', test: null, message: `Unhandled error: ${unhandled}` });
+      }
+      earlierTests.push(...tests);
+    }
+    return { outcome: { kind: 'passed' }, cost, steps, process: clean };
+  }
+
+  async close(): Promise<void> {
+    const current = this.#current;
+    this.#current = undefined;
+    await current?.instance.close();
+  }
+
+  #testFile(file: number): string {
+    const path = this.#files.testFiles.get(file);
+    if (path === undefined) throw new Error(`The build has no test file ${file}`);
+    return path;
+  }
+}

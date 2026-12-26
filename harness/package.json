@@ -1,0 +1,30 @@
+{
+  "name": "tsmutant-harness",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-reporter=spec 'tests/*.test.ts'",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@testing-library/dom": "10.4.1",
+    "@testing-library/react": "16.3.2",
+    "@types/node": "26.6.12",
+    "@vitejs/plugin-react": "6.0.0",
+    "@types/react": "19.2.17",
+    "@vitest/runner": "4.1.10",
+    "@vitest/snapshot": "4.1.10",
+    "happy-dom": "21.0.4",
+    "jsdom": "31.3.0",
+    "oxc-transform": "0.164.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "typescript": "7.1.2",
+    "vite-tsconfig-paths": "6.1.1",
+    "vitest": "4.1.10"
+  }
+}

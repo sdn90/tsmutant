@@ -1,0 +1,11 @@
+{
+  "name": "workers-fixture",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "kv_namespaces": [{ "binding": "NOTES", "id": "00000000000000000000000000000000" }],
+  "d1_databases": [
+    { "binding": "ORDERS", "database_name": "orders", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ],
+  "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]
+}

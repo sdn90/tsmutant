@@ -1,0 +1,239 @@
+use oxc::allocator::{Allocator, ArenaVec, CloneIn, TakeIn};
+use oxc::ast::ast::*;
+use oxc::ast::builder::AstBuilder;
+use oxc::ast_visit::{VisitJsMut, walk_js_mut};
+use oxc::span::{GetSpan, SPAN, Span};
+
+use crate::mutants::id::MutantId;
+use crate::mutants::site::{Comparison, ExpressionMutant, RemovalKind, SiteTable};
+use crate::mutants::{spine, steps, switch};
+
+pub fn mutant_build<'a>(
+    allocator: &'a Allocator,
+    program: &Program<'a>,
+    sites: &SiteTable<'a>,
+) -> Program<'a> {
+    instrument(allocator, program, sites, Build::Mutant)
+}
+
+pub fn baseline_build<'a>(
+    allocator: &'a Allocator,
+    program: &Program<'a>,
+    sites: &SiteTable<'a>,
+) -> Program<'a> {
+    instrument(allocator, program, sites, Build::Baseline)
+}
+
+#[derive(Clone, Copy)]
+enum Build {
+    Mutant,
+    Baseline,
+}
+
+struct Instrumenter<'a, 's> {
+    allocator: &'a Allocator,
+    builder: AstBuilder<'a>,
+    sites: &'s SiteTable<'a>,
+    build: Build,
+}
+
+fn instrument<'a>(
+    allocator: &'a Allocator,
+    original: &Program<'a>,
+    sites: &SiteTable<'a>,
+    build: Build,
+) -> Program<'a> {
+    let mut program = original.clone_in_with_semantic_ids(allocator);
+    let builder = AstBuilder::from_program(allocator, &program);
+    Instrumenter {
+        allocator,
+        builder,
+        sites,
+        build,
+    }
+    .visit_program(&mut program);
+    if !switch::is_name_taken(original) {
+        steps::count_loop_steps(allocator, &mut program);
+    }
+    program
+}
+
+fn replace_on_spine<'a>(site: &mut Expression<'a>, node: Span, replacement: Expression<'a>) {
+    if site.span() == node {
+        *site = replacement;
+        return;
+    }
+    let next = match site {
+        Expression::ChainExpression(chain) => spine::chain_target_mut(&mut chain.expression),
+        Expression::UnaryExpression(reference) => &mut reference.argument,
+        Expression::NewExpression(new) => &mut new.callee,
+        Expression::TaggedTemplateExpression(tagged) => &mut tagged.tag,
+        Expression::TSAsExpression(cast) => &mut cast.expression,
+        Expression::TSSatisfiesExpression(satisfies) => &mut satisfies.expression,
+        Expression::TSTypeAssertion(assertion) => &mut assertion.expression,
+        Expression::TSInstantiationExpression(instantiation) => &mut instantiation.expression,
+        link => spine::link_target_mut(link).expect("a mutated node is on the spine of its site"),
+    };
+    replace_on_spine(next, node, replacement);
+}
+
+impl<'a> Instrumenter<'a, '_> {
+    fn removal(&self, kind: RemovalKind, span: Span) -> Option<MutantId> {
+        self.sites.removals.get(&(kind, span)).copied()
+    }
+
+    fn arm(&self, site: &Expression<'a>, mutant: &ExpressionMutant<'a>) -> Expression<'a> {
+        let replacement = mutant.replacement.clone_in(self.allocator);
+        if mutant.node == site.span() {
+            return replacement;
+        }
+        let mut arm = site.clone_in(self.allocator);
+        replace_on_spine(&mut arm, mutant.node, replacement);
+        arm
+    }
+
+    fn switch_expression(&mut self, site: &mut Expression<'a>, mutants: &[ExpressionMutant<'a>]) {
+        let arms: Vec<_> = mutants
+            .iter()
+            .map(|mutant| self.arm(site, mutant))
+            .collect();
+        walk_js_mut::walk_expression(self, site);
+        for (mutant, arm) in mutants.iter().zip(arms).rev() {
+            let original = site.take_in(&self.allocator);
+            let test = switch::is_active(mutant.id, &self.builder);
+            let span = original.span();
+            *site =
+                Expression::new_conditional_expression(span, test, arm, original, &self.builder);
+        }
+    }
+
+    fn record_expression(&mut self, site: &mut Expression<'a>, mutants: &[ExpressionMutant<'a>]) {
+        walk_js_mut::walk_expression(self, site);
+        let span = site.span();
+        let mut shadows = vec![];
+        let mut constants = vec![];
+        for mutant in mutants {
+            match mutant.comparison {
+                Comparison::AlwaysDiffers => {}
+                Comparison::Operands(shadow) => shadows.push((mutant.id, shadow)),
+                Comparison::Truth(constant) => constants.push((mutant.id, constant)),
+            }
+        }
+        let mut value = site.take_in(&self.allocator);
+        if !shadows.is_empty() {
+            let Expression::BinaryExpression(binary) = value else {
+                unreachable!("only a binary expression has operands to compare")
+            };
+            let binary = binary.unbox();
+            value = switch::binary(
+                binary.operator,
+                binary.left,
+                binary.right,
+                &shadows,
+                &self.builder,
+            );
+        }
+        if !constants.is_empty() {
+            value = switch::truth(value, &constants, &self.builder);
+        }
+        let reach = switch::reach(mutants.iter().map(|mutant| mutant.id), &self.builder);
+        *site = Expression::new_sequence_expression(span, [reach, value], &self.builder);
+    }
+
+    fn guard(&self, id: MutantId, original: Statement<'a>) -> Statement<'a> {
+        let test = switch::is_inactive(id, &self.builder);
+        Statement::new_if_statement(SPAN, test, original, None, &self.builder)
+    }
+
+    fn guard_all(&self, id: MutantId, statements: &mut ArenaVec<'a, Statement<'a>>) {
+        match self.build {
+            Build::Mutant => {
+                let original = statements.take_in(&self.allocator);
+                let block = Statement::new_block_statement(SPAN, original, &self.builder);
+                statements.push(self.guard(id, block));
+            }
+            Build::Baseline => statements.insert(0, switch::reach_statement(id, &self.builder)),
+        }
+    }
+
+    fn guard_function(&self, id: MutantId, statements: &mut ArenaVec<'a, Statement<'a>>) {
+        let first = match self.build {
+            Build::Mutant => {
+                let leave = Statement::new_return_statement(SPAN, None, &self.builder);
+                let test = switch::is_active(id, &self.builder);
+                Statement::new_if_statement(SPAN, test, leave, None, &self.builder)
+            }
+            Build::Baseline => switch::reach_statement(id, &self.builder),
+        };
+        statements.insert(0, first);
+    }
+
+    fn guard_statement(&self, id: MutantId, statement: &mut Statement<'a>) {
+        let original = statement.take_in(&self.allocator);
+        let body = match self.build {
+            Build::Mutant => ArenaVec::from_array_in([self.guard(id, original)], &self.builder),
+            Build::Baseline => {
+                let reach = switch::reach_statement(id, &self.builder);
+                ArenaVec::from_array_in([reach, original], &self.builder)
+            }
+        };
+        *statement = Statement::new_block_statement(SPAN, body, &self.builder);
+    }
+
+    fn absent_loop_test(&self, id: MutantId) -> Expression<'a> {
+        match self.build {
+            Build::Mutant => switch::is_inactive(id, &self.builder),
+            Build::Baseline => {
+                let forever = Expression::new_boolean_literal(SPAN, true, &self.builder);
+                let reach = switch::reach([id], &self.builder);
+                Expression::new_sequence_expression(SPAN, [reach, forever], &self.builder)
+            }
+        }
+    }
+}
+
+impl<'a> VisitJsMut<'a> for Instrumenter<'a, '_> {
+    fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+        let sites = self.sites;
+        match (sites.expressions.get(&expression.span()), self.build) {
+            (None, _) => walk_js_mut::walk_expression(self, expression),
+            (Some(mutants), Build::Mutant) => self.switch_expression(expression, mutants),
+            (Some(mutants), Build::Baseline) => self.record_expression(expression, mutants),
+        }
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        walk_js_mut::walk_function_body(self, body);
+        if let Some(id) = self.removal(RemovalKind::FunctionBody, body.span) {
+            self.guard_function(id, &mut body.statements);
+        }
+    }
+
+    fn visit_block_statement(&mut self, block: &mut BlockStatement<'a>) {
+        walk_js_mut::walk_block_statement(self, block);
+        if let Some(id) = self.removal(RemovalKind::Block, block.span) {
+            self.guard_all(id, &mut block.body);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &mut Statement<'a>) {
+        walk_js_mut::walk_statement(self, statement);
+        if let Some(id) = self.removal(RemovalKind::Statement, statement.span()) {
+            self.guard_statement(id, statement);
+        }
+    }
+
+    fn visit_switch_case(&mut self, case: &mut SwitchCase<'a>) {
+        walk_js_mut::walk_switch_case(self, case);
+        if let Some(id) = self.removal(RemovalKind::CaseBody, case.span) {
+            self.guard_all(id, &mut case.consequent);
+        }
+    }
+
+    fn visit_for_statement(&mut self, statement: &mut ForStatement<'a>) {
+        walk_js_mut::walk_for_statement(self, statement);
+        if let Some(id) = self.removal(RemovalKind::AbsentLoopTest, statement.span) {
+            statement.test = Some(self.absent_loop_test(id));
+        }
+    }
+}

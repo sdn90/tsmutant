@@ -1,0 +1,131 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use crate::baseline::file::MeasuredFile;
+use crate::baseline::imports::MutantsInImports;
+use crate::baseline::run::CompletedRun;
+use crate::mutants::id::MutantId;
+use crate::suite::file::{TestFileId, TestName};
+use crate::verdict::{Coverage, CoveringSet, IncompleteFiles, NeededFiles};
+
+#[derive(Default)]
+struct ReachInFile {
+    tests: Vec<TestName>,
+    is_reached_outside_tests: bool,
+    differs: bool,
+}
+
+#[derive(Default)]
+struct ReachInAllFiles {
+    is_reached: bool,
+    needed: BTreeMap<TestFileId, CoveringSet>,
+}
+
+pub fn coverage_by_mutant(
+    mutants: impl IntoIterator<Item = MutantId>,
+    imports: &MutantsInImports,
+    measured: &BTreeMap<TestFileId, MeasuredFile>,
+) -> BTreeMap<MutantId, Coverage> {
+    let mut reaches: BTreeMap<MutantId, ReachInAllFiles> = BTreeMap::new();
+    for (&file, measurement) in measured {
+        match measurement {
+            MeasuredFile::Repeatable(run) => {
+                for (mutant, reach) in reach_in_file(run) {
+                    let total = reaches.entry(mutant).or_default();
+                    total.is_reached = true;
+                    if reach.differs {
+                        total.needed.insert(file, reach.covering_set(run));
+                    }
+                }
+            }
+            MeasuredFile::Unrepeatable { .. } => {
+                for mutant in imported_mutants(imports, file) {
+                    let total = reaches.entry(mutant).or_default();
+                    total.needed.insert(file, CoveringSet::Whole);
+                }
+            }
+        }
+    }
+    mutants
+        .into_iter()
+        .map(|mutant| {
+            let reach = reaches.remove(&mutant).unwrap_or_default();
+            (mutant, reach.coverage())
+        })
+        .collect()
+}
+
+pub fn incomplete_files_by_mutant(
+    imports: &MutantsInImports,
+    incomplete: impl IntoIterator<Item = TestFileId>,
+) -> BTreeMap<MutantId, IncompleteFiles> {
+    let mut files: BTreeMap<MutantId, BTreeSet<TestFileId>> = BTreeMap::new();
+    for file in incomplete {
+        for mutant in imported_mutants(imports, file) {
+            files.entry(mutant).or_default().insert(file);
+        }
+    }
+    files
+        .into_iter()
+        .filter_map(|(mutant, files)| Some((mutant, IncompleteFiles::new(files)?)))
+        .collect()
+}
+
+fn reach_in_file(run: &CompletedRun) -> BTreeMap<MutantId, ReachInFile> {
+    let mut reaches: BTreeMap<MutantId, ReachInFile> = BTreeMap::new();
+    for (name, test) in &run.tests {
+        for &mutant in &test.reach.reached {
+            let reach = reaches.entry(MutantId(mutant)).or_default();
+            reach.tests.push(name.clone());
+        }
+    }
+    for &mutant in &run.outside_tests.reached {
+        let reach = reaches.entry(MutantId(mutant)).or_default();
+        reach.is_reached_outside_tests = true;
+    }
+    let differing: BTreeSet<NonZeroU32> = run
+        .tests
+        .values()
+        .map(|test| &test.reach)
+        .chain([&run.outside_tests])
+        .flat_map(|reach| reach.differing.iter().copied())
+        .collect();
+    for mutant in differing {
+        reaches.entry(MutantId(mutant)).or_default().differs = true;
+    }
+    reaches
+}
+
+fn imported_mutants(
+    imports: &MutantsInImports,
+    file: TestFileId,
+) -> impl Iterator<Item = MutantId> {
+    imports
+        .get(&file)
+        .into_iter()
+        .flatten()
+        .flat_map(|range| {
+            (0..range.count.get()).filter_map(|offset| range.first.checked_add(offset))
+        })
+        .map(MutantId)
+}
+
+impl ReachInFile {
+    fn covering_set(self, run: &CompletedRun) -> CoveringSet {
+        if self.is_reached_outside_tests || self.tests.len() == run.tests.len() {
+            CoveringSet::Whole
+        } else {
+            CoveringSet::Subset(self.tests)
+        }
+    }
+}
+
+impl ReachInAllFiles {
+    fn coverage(self) -> Coverage {
+        match NeededFiles::new(self.needed) {
+            Some(files) => Coverage::Needed(files),
+            None if self.is_reached => Coverage::NeverDiffers,
+            None => Coverage::NotReached,
+        }
+    }
+}
