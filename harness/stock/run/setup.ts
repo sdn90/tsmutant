@@ -4,6 +4,7 @@ import { inject, TestRunner } from 'vitest';
 import type { TestId } from '../../protocol.ts';
 import type { MutantSwitch } from '../../run/switch.ts';
 import { recordBaseline } from './baseline.ts';
+import { recordEvidenceBatch } from './batch.ts';
 import { recordEvidence } from './evidence.ts';
 import { testHost } from './host.ts';
 import type { RunPlan, RunReport, RunResult } from './plan.ts';
@@ -25,7 +26,9 @@ if (plan !== undefined) {
   const record =
     plan.kind === 'baseline'
       ? recordBaseline(file, plan, highestMutant)
-      : recordEvidence(file, plan);
+      : plan.kind === 'evidence-batch'
+        ? recordEvidenceBatch(file, plan)
+        : recordEvidence(file, plan);
   Object.assign(globalThis, { __tsmutant: record.mutantSwitch });
   const processorTime = testHost.startProcessorMeter();
   const endsWithoutDuration = new Set(['fail', 'skip', 'todo']);

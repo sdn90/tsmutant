@@ -5,6 +5,8 @@ import { encodeReply, parseCommand } from './protocol.ts';
 import type {
   BaselineCommand,
   BaselineReply,
+  EvidenceBatchCommand,
+  EvidenceBatchReply,
   EvidenceCommand,
   EvidenceReply,
   Reply,
@@ -14,6 +16,7 @@ export interface CommandWorker {
   readonly start: () => Promise<unknown>;
   readonly baseline: (command: BaselineCommand) => Promise<BaselineReply>;
   readonly evidence: (command: EvidenceCommand) => Promise<EvidenceReply>;
+  readonly evidenceBatch?: (command: EvidenceBatchCommand) => Promise<EvidenceBatchReply>;
 }
 
 export function required(value: string | undefined, name: string): string {
@@ -23,7 +26,7 @@ export function required(value: string | undefined, name: string): string {
 
 export async function serve(
   port: number,
-  { start, baseline, evidence }: CommandWorker,
+  { start, baseline, evidence, evidenceBatch }: CommandWorker,
   whenClosed: () => void = () => {},
 ): Promise<void> {
   const socket = connect(port, '127.0.0.1');
@@ -33,6 +36,9 @@ export async function serve(
   send({ kind: 'ready' });
   for await (const line of createInterface({ input: socket })) {
     const command = parseCommand(line);
-    send(await (command.kind === 'baseline' ? baseline(command) : evidence(command)));
+    if (command.kind === 'baseline') send(await baseline(command));
+    else if (command.kind === 'evidence') send(await evidence(command));
+    else if (evidenceBatch !== undefined) send(await evidenceBatch(command));
+    else throw new Error('This worker does not support evidence-batch');
   }
 }

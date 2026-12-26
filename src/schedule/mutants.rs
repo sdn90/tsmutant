@@ -20,10 +20,11 @@ use crate::suite::file::TestFileId;
 use crate::verdict::{Coverage, CoveringSelection};
 use crate::workers::error::WorkerError;
 use crate::workers::pool::{Exchange, Progress, WorkItems, Worker, WorkerPool};
-use crate::workers::protocol::EvidenceRun;
+use crate::workers::protocol::{BatchMutant, EvidenceBatchRun, EvidenceRun};
 use crate::workers::run_loop::RunLoop;
 
 pub const START_OF_STOCK_LANE: Duration = Duration::from_secs(2);
+const STOCK_BATCH_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunTotals {
@@ -58,6 +59,13 @@ struct MutantPhase<'k> {
 enum StoppedMutant {
     Closed(ClosedMutant),
     Suspected(Box<SuspectedMutant>, Option<Usability>),
+    Requeue(OpenMutant),
+    Fallback(OpenMutant),
+}
+
+enum WorkUnit {
+    Single(Box<OpenMutant>),
+    Batch(Vec<OpenMutant>),
 }
 
 pub fn run_mutants(
@@ -78,6 +86,7 @@ pub fn run_mutants(
             Coverage::NotReached | Coverage::NeverDiffers => None,
         })
         .collect();
+    let mut single_only: Vec<OpenMutant> = vec![];
     let mut mutants = vec![];
     let mut selections = BTreeMap::new();
     let claimed_checks = Mutex::new(BTreeSet::new());
@@ -86,42 +95,73 @@ pub fn run_mutants(
         known,
         log: Mutex::new(RunLog::default()),
     };
-    while !open.is_empty() {
-        let work = work_items(mem::take(&mut open), measured, pool.sleeping_workers());
-        let stopped = pool.run_all(work, |worker, mut open| {
-            loop {
+    while !open.is_empty() || !single_only.is_empty() {
+        let work = batched_work_items(
+            mem::take(&mut open),
+            mem::take(&mut single_only),
+            measured,
+            known,
+            pool.sleeping_workers(),
+        );
+        let finish_suspected = |worker: &mut Worker,
+                                suspect: SuspectedMutant|
+         -> Result<StoppedMutant, WorkerError> {
+            let is_first = claimed_checks
+                .lock()
+                .expect("a worker thread does not panic")
+                .insert(suspect.covering().clone());
+            let check = if is_first {
+                let check = RunPurpose::SelectionCheck;
+                let end = phase.run(worker, suspect.run(), check, true)?;
+                Some(Usability::from_run_with_no_mutant(&end))
+            } else {
+                None
+            };
+            Ok(StoppedMutant::Suspected(Box::new(suspect), check))
+        };
+        let stopped = pool.run_all(work, |worker, unit| match unit {
+            WorkUnit::Single(mut open) => loop {
                 let is_first_attempt = open.is_first_attempt();
                 let end = phase.run(worker, open.next_run(), open.purpose(), is_first_attempt)?;
                 match open.after(end) {
-                    MutantWork::Open(next) => open = next,
-                    MutantWork::Interrupted(open) => return Ok(Progress::Interrupted(open)),
+                    MutantWork::Open(next) => *open = next,
+                    MutantWork::Interrupted(next) => {
+                        return Ok(Progress::Interrupted(WorkUnit::Single(Box::new(next))));
+                    }
                     MutantWork::Closed(closed) => {
-                        return Ok(Progress::Finished(StoppedMutant::Closed(closed)));
+                        return Ok(Progress::Finished(vec![StoppedMutant::Closed(closed)]));
                     }
                     MutantWork::Suspected(suspect) => {
-                        let is_first = claimed_checks
-                            .lock()
-                            .expect("a worker thread does not panic")
-                            .insert(suspect.covering().clone());
-                        let check = if is_first {
-                            let check = RunPurpose::SelectionCheck;
-                            let end = phase.run(worker, suspect.run(), check, true)?;
-                            Some(Usability::from_run_with_no_mutant(&end))
-                        } else {
-                            None
-                        };
-                        return Ok(Progress::Finished(StoppedMutant::Suspected(
-                            Box::new(suspect),
-                            check,
-                        )));
+                        return Ok(Progress::Finished(vec![finish_suspected(worker, suspect)?]));
                     }
                 }
+            },
+            WorkUnit::Batch(batch) => {
+                let outcomes = phase.run_batch(worker, &batch)?;
+                let mut results = Vec::with_capacity(batch.len());
+                for (open, end) in batch.into_iter().zip(outcomes) {
+                    let Some(end) = end else {
+                        results.push(StoppedMutant::Fallback(open));
+                        continue;
+                    };
+                    match open.after(end) {
+                        MutantWork::Open(next) => results.push(StoppedMutant::Requeue(next)),
+                        MutantWork::Interrupted(open) => results.push(StoppedMutant::Fallback(open)),
+                        MutantWork::Closed(closed) => results.push(StoppedMutant::Closed(closed)),
+                        MutantWork::Suspected(suspect) => {
+                            results.push(finish_suspected(worker, suspect)?);
+                        }
+                    }
+                }
+                Ok(Progress::Finished(results))
             }
         })?;
         let mut suspects = vec![];
-        for mutant in stopped {
+        for mutant in stopped.into_iter().flatten() {
             match mutant {
                 StoppedMutant::Closed(closed) => mutants.push(closed),
+                StoppedMutant::Requeue(next) => open.push(next),
+                StoppedMutant::Fallback(next) => single_only.push(next),
                 StoppedMutant::Suspected(suspect, check) => {
                     if let Some(usability) = check {
                         selections.insert(suspect.covering().clone(), usability);
@@ -153,6 +193,67 @@ pub fn run_mutants(
         trace,
         outcomes,
     })
+}
+
+fn can_batch(
+    open: &OpenMutant,
+    measured: &BTreeMap<TestFileId, MeasuredFile>,
+    known: &RunOutcomes,
+) -> bool {
+    let run = open.next_run();
+    open.purpose() == RunPurpose::Evidence
+        && open.is_first_attempt()
+        && run.run_loop == RunLoop::Stock
+        && measured[&run.file].can_batch_mutant(run.mutant)
+        && known.find(run.file, Some(run.mutant), &run.tests).is_none()
+}
+
+fn batched_work_items(
+    batchable_candidates: Vec<OpenMutant>,
+    single_only: Vec<OpenMutant>,
+    measured: &BTreeMap<TestFileId, MeasuredFile>,
+    known: &RunOutcomes,
+    sleeping_workers: u32,
+) -> WorkItems<WorkUnit> {
+    let mut by_file: BTreeMap<TestFileId, Vec<OpenMutant>> = BTreeMap::new();
+    let mut singles = single_only;
+    for open in batchable_candidates {
+        if can_batch(&open, measured, known) {
+            by_file.entry(open.next_run().file).or_default().push(open);
+        } else {
+            singles.push(open);
+        }
+    }
+    let mut batches: Vec<Vec<OpenMutant>> = vec![];
+    for (_, mut group) in by_file {
+        while group.len() > STOCK_BATCH_SIZE {
+            let rest = group.split_off(STOCK_BATCH_SIZE);
+            batches.push(group);
+            group = rest;
+        }
+        if group.len() >= 2 {
+            batches.push(group);
+        } else {
+            singles.extend(group);
+        }
+    }
+    let single_work = work_items(singles, measured, sleeping_workers);
+    let busy = batches
+        .into_iter()
+        .map(WorkUnit::Batch)
+        .chain(
+            single_work
+                .busy
+                .into_iter()
+                .map(|open| WorkUnit::Single(Box::new(open))),
+        )
+        .collect();
+    let sleeping = single_work
+        .sleeping
+        .into_iter()
+        .map(|open| WorkUnit::Single(Box::new(open)))
+        .collect();
+    WorkItems { busy, sleeping }
 }
 
 pub fn work_items(
@@ -250,6 +351,67 @@ impl MutantPhase<'_> {
             }
             Exchange::Silent => RunEnd::NoAnswer,
             Exchange::Stopped(exit) => RunEnd::WorkerStopped(exit),
+        })
+    }
+
+    fn run_batch(
+        &self,
+        worker: &mut Worker,
+        batch: &[OpenMutant],
+    ) -> Result<Vec<Option<RunEnd>>, WorkerError> {
+        let file = batch[0].next_run().file;
+        let wall_clock: Duration = batch
+            .iter()
+            .map(|open| open.next_run().budget.wall_clock)
+            .sum();
+        let mutants: Vec<BatchMutant<'_>> = batch
+            .iter()
+            .map(|open| {
+                let run = open.next_run();
+                BatchMutant {
+                    mutant: run.mutant.0,
+                    selection: run.tests.for_worker(),
+                    known_failing: &run.known_failing,
+                    step_budget: &run.budget.steps,
+                }
+            })
+            .collect();
+        let request = EvidenceBatchRun {
+            file,
+            mutants: &mutants,
+            wall_clock_limit_ms: wall_clock.as_millis().try_into().unwrap_or(u64::MAX),
+        };
+        let started = Instant::now();
+        let exchange = worker.evidence_batch(RunLoop::Stock, request, wall_clock)?;
+        let elapsed = started.elapsed();
+        let RunLog {
+            totals, outcomes, ..
+        } = &mut *self.log();
+        totals.runs += 1;
+        totals.worker += elapsed;
+        Ok(match exchange {
+            Exchange::Replied(reply) => {
+                totals.load += milliseconds(reply.load_ms);
+                totals.tests += milliseconds(reply.wall_ms - reply.load_ms);
+                let mut by_mutant: BTreeMap<_, _> = reply
+                    .results
+                    .into_iter()
+                    .map(|result| (result.mutant, result.outcome))
+                    .collect();
+                batch
+                    .iter()
+                    .map(|open| {
+                        let run = open.next_run();
+                        let outcome = by_mutant.remove(&run.mutant.0)??;
+                        let end = RunEnd::Outcome(outcome.clone());
+                        if !end.is_suspect_failure(run) {
+                            outcomes.record(run.file, Some(run.mutant), &run.tests, &outcome);
+                        }
+                        Some(end)
+                    })
+                    .collect()
+            }
+            Exchange::Silent | Exchange::Stopped(_) => vec![None; batch.len()],
         })
     }
 }

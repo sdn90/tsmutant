@@ -238,7 +238,7 @@ fn the_budget_of_a_run_counts_the_selected_tests_and_the_code_outside_tests() {
     let budget = |steps: &[(&str, u64)], wall_ms| {
         let counts = RunCounts {
             steps: CountsByTest {
-                outside_tests: 7,
+                outside_tests: 3,
                 tests: steps
                     .iter()
                     .map(|&(id, count)| (id.into(), count))
@@ -255,7 +255,7 @@ fn the_budget_of_a_run_counts_the_selected_tests_and_the_code_outside_tests() {
             budget(&[("a", 50), ("b", 5000)], 1010)
         ]
     );
-    assert!(budgets[0].steps.outside_tests > 7 && budgets[0].steps.tests[&"a".into()] > 50);
+    assert!(budgets[0].steps.outside_tests > 3 && budgets[0].steps.tests[&"a".into()] > 50);
     assert!(budgets[0].wall_clock > Duration::from_millis(110));
 }
 

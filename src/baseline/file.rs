@@ -4,6 +4,7 @@ use crate::baseline::cost::{ProcessorUse, RunCost, RunCounts};
 use crate::baseline::routes::files_with_known_failures;
 use crate::baseline::run::{CompletedRun, ExclusionReason, KnownFailures};
 use crate::baseline::time_sensitivity::TimeSensitivity;
+use crate::mutants::id::MutantId;
 use crate::suite::file::{TestFileId, TestName};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,17 @@ impl MeasuredFile {
         match self {
             Self::Repeatable(run) => run.tests.keys().collect(),
             Self::Unrepeatable { tests, .. } => tests.iter().collect(),
+        }
+    }
+
+    pub fn can_batch_mutant(&self, mutant: MutantId) -> bool {
+        match self {
+            Self::Repeatable(run) => {
+                run.known_failures.is_empty()
+                    && !run.has_concurrent_groups()
+                    && !run.outside_tests.reached.contains(&mutant.0)
+            }
+            Self::Unrepeatable { .. } => false,
         }
     }
 }

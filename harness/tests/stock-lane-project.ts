@@ -14,7 +14,14 @@ import { dirname, join, relative, resolve } from 'node:path';
 import type { TestContext } from 'node:test';
 
 import { WorkerClient } from '../dev/worker-client.ts';
-import type { BaselineReply, CompletedBaseline, EvidenceCommand, EvidenceReply } from '../protocol.ts';
+import type {
+  BaselineReply,
+  BatchMutant,
+  CompletedBaseline,
+  EvidenceBatchReply,
+  EvidenceCommand,
+  EvidenceReply,
+} from '../protocol.ts';
 import type { RunLimits } from '../stock/instance.ts';
 import { StockLane } from '../stock/lane.ts';
 import type { TestFileImports } from '../stock/settings/imports.ts';
@@ -195,6 +202,23 @@ export class LaneClient {
       timerBudget: { outsideTests: noLimit, tests: {} },
       wallClockLimitMs: 30_000,
       ...limits,
+    });
+  }
+
+  evidenceBatch(
+    testFile: string,
+    mutants: readonly (Partial<BatchMutant> & { readonly mutant: number })[],
+    wallClockLimitMs = 30_000,
+  ): Promise<EvidenceBatchReply> {
+    return this.client.evidenceBatch({
+      file: this.#file(testFile),
+      mutants: mutants.map((entry) => ({
+        selection: { kind: 'whole' },
+        knownFailing: [],
+        stepBudget: { outsideTests: noLimit, tests: {} },
+        ...entry,
+      })),
+      wallClockLimitMs,
     });
   }
 }

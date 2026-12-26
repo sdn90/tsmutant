@@ -5,7 +5,10 @@ import type {
   BaselineCommand,
   BaselineOutcome,
   BaselineReply,
+  BatchMutantResult,
   CompletedBaseline,
+  EvidenceBatchCommand,
+  EvidenceBatchReply,
   EvidenceCommand,
   EvidenceOutcome,
   EvidenceReply,
@@ -135,6 +138,33 @@ export class StockLane {
     return { kind: 'evidence', request, outcome, steps, timers: 0, ...processorUse(cost), process };
   }
 
+  async evidenceBatch(command: EvidenceBatchCommand): Promise<EvidenceBatchReply> {
+    const unrun = (): readonly BatchMutantResult[] =>
+      command.mutants.map(({ mutant }) => ({ mutant, outcome: null, steps: 0 }));
+    try {
+      const { results, cost, process } = await this.#judgeBatch(
+        this.#testFile(command.file),
+        command,
+      );
+      return {
+        kind: 'evidence-batch',
+        request: command.request,
+        results,
+        ...processorUse(cost),
+        process,
+      };
+    } catch {
+      await this.close();
+      return {
+        kind: 'evidence-batch',
+        request: command.request,
+        results: unrun(),
+        ...processorUse(noCost),
+        process: clean,
+      };
+    }
+  }
+
   async #attempt<Outcome>(
     work: () => Promise<Attempt<Outcome>>,
   ): Promise<Attempt<Outcome | { readonly kind: 'unsupported'; readonly reason: string }>> {
@@ -241,6 +271,45 @@ export class StockLane {
       earlierTests.push(...tests);
     }
     return { outcome: { kind: 'passed' }, cost, steps, process: clean };
+  }
+
+  async #judgeBatch(
+    testFile: string,
+    { mutants, wallClockLimitMs }: EvidenceBatchCommand,
+  ): Promise<{
+    readonly results: readonly BatchMutantResult[];
+    readonly cost: Cost;
+    readonly process: ProcessState;
+  }> {
+    const unrun = (): readonly BatchMutantResult[] =>
+      mutants.map(({ mutant }) => ({ mutant, outcome: null, steps: 0 }));
+    const instance = await this.open('mutant');
+    const projects = instance.projectsOf(testFile);
+    if (projects.length !== 1) return { results: unrun(), cost: noCost, process: clean };
+    const [project] = projects;
+    const overrun = new StepOverrun();
+    this.#overrun = overrun;
+    const plan: RunPlan = {
+      kind: 'evidence-batch',
+      mutants,
+      overrunSignal: overrun.signal,
+      earlierTests: [],
+      isLastProject: true,
+    };
+    const laneCpu = process.cpuUsage();
+    const limits = { loadMs: wallClockLimitMs + loadGraceMs, testsMs: wallClockLimitMs };
+    const run = await instance.run(project!, testFile, plan, limits);
+    const cost = addCost(noCost, run, process.cpuUsage(laneCpu));
+    if (run.kind === 'stopped') {
+      return { results: unrun(), cost, process: run.vitest === 'stuck' ? stuck : clean };
+    }
+    if (run.kind === 'lost' || run.unhandledErrors.length > 0) {
+      return { results: unrun(), cost, process: clean };
+    }
+    if (run.report.kind !== 'evidence-batch') {
+      throw new Error('The report is not of a batch evidence run');
+    }
+    return { results: run.report.results, cost, process: clean };
   }
 
   async close(): Promise<void> {

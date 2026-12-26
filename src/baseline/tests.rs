@@ -168,17 +168,17 @@ fn a_file_with_two_different_runs_is_needed_for_each_imported_mutant() {
 
 #[test]
 fn two_runs_that_differ_only_in_cost_are_repeatable_and_keep_the_largest_costs() {
-    let run = |test_ms: f64, load_ms: f64, evaluations: u64| {
+    let run = |test_ms: f64, load_ms: f64, timers: u64| {
         let mut test = passed("a", &[1], &[1]);
         test["wallMs"] = json!(test_ms);
-        test["evaluations"] = json!(evaluations);
+        test["timers"] = json!(timers);
         let outcome = completed(&[test], &outside(&[], &[]));
         CompletedRun::from_reply(reply(&outcome, load_ms, load_ms + test_ms)).unwrap()
     };
     let measured = MeasuredFile::from_two_runs(run(30.0, 5.0, 2), &run(10.0, 7.0, 3)).unwrap();
     assert!(matches!(measured, MeasuredFile::Repeatable(_)));
     assert_eq!(measured.cost().wall, milliseconds(37.0));
-    assert_eq!(measured.cost().steps, 3);
+    assert_eq!(measured.cost().timers, 3);
 }
 
 #[test]

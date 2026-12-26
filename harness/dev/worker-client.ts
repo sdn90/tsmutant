@@ -8,6 +8,8 @@ import { createInterface } from 'node:readline';
 
 import type {
   BaselineReply,
+  EvidenceBatchCommand,
+  EvidenceBatchReply,
   EvidenceCommand,
   EvidenceReply,
   Reply,
@@ -79,6 +81,13 @@ export class WorkerClient {
   async evidence(command: Omit<EvidenceCommand, 'kind' | 'request'>): Promise<EvidenceReply> {
     this.sendLine(JSON.stringify({ kind: 'evidence', request: ++this.#request, ...command }));
     return (await this.#receive()) as EvidenceReply;
+  }
+
+  async evidenceBatch(
+    command: Omit<EvidenceBatchCommand, 'kind' | 'request'>,
+  ): Promise<EvidenceBatchReply> {
+    this.sendLine(JSON.stringify({ kind: 'evidence-batch', request: ++this.#request, ...command }));
+    return (await this.#receive()) as EvidenceBatchReply;
   }
 
   sendLine(line: string): void {

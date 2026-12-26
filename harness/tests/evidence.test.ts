@@ -187,7 +187,10 @@ test('an endless iterator in native code ends as over budget and leaves a clean 
   const { evidence } = await startFixture(context, {
     'iterator.spec.ts': specModule(`it('collects', () => {
       let left = 3;
-      const next = () => ({ value: 0, done: __tsmutant.active === 1 ? false : left-- === 0 });
+      const next = () => {
+        if (++__tsmutant.steps > __tsmutant.budget) __tsmutant.overBudget();
+        return { value: 0, done: __tsmutant.active === 1 ? false : left-- === 0 };
+      };
       expect(Array.from({ [Symbol.iterator]: () => ({ next }) })).toHaveLength(3);
     });`),
   });
@@ -302,11 +305,11 @@ test('a test gets its own share of the step budget only when it starts', async (
       it('small', () => useSteps(__tsmutant.active === 2 ? 11 : 10));
       it('large', () => useSteps(500));`),
   });
-  const stepBudget = { outsideTests: 1, tests: { small: 10, large: 500 } };
+  const stepBudget = { outsideTests: 0, tests: { small: 10, large: 500 } };
   const within = await evidence('steps.spec.ts', 1, { stepBudget });
-  deepEqual([within.outcome, within.steps], [passed, 511]);
+  deepEqual([within.outcome, within.steps], [passed, 510]);
   const over = await evidence('steps.spec.ts', 2, { stepBudget });
-  deepEqual([over.outcome, over.steps], [{ kind: 'over-budget', limit: 'steps' }, 12]);
+  deepEqual([over.outcome, over.steps], [{ kind: 'over-budget', limit: 'steps' }, 11]);
 });
 
 test('a test that starts more timers than its share is over budget', async (context) => {

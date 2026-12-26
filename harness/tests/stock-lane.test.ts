@@ -619,4 +619,77 @@ describe('the stock worker', { skip: skipWithoutBinary, concurrency: true }, () 
     await lane.client.stop();
     deepEqual(directoryState(project.root), stateBefore);
   });
+
+  describe('in a batch', { concurrency: 1 }, () => {
+    test('evaluates killed, survived, and over-budget mutants in one file load', async (context) => {
+      const project = new StockProject(context, {
+        'vitest.config.ts': `export default { test: { environment: 'node' } };`,
+        'src/math.ts': `
+          export const add = (a: number, b: number) => a + b;
+          export const unusedBranch = (x: number) => (x > 0 ? x : 0);
+          export const loop = (n: number) => {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += i;
+            return total;
+          };`,
+        'tests/math.test.ts': `
+          import { expect, it } from 'vitest';
+          import { add, loop, unusedBranch } from '../src/math';
+          let loads = Number(Reflect.get(globalThis, '__batchLoads') ?? 0) + 1;
+          Object.assign(globalThis, { __batchLoads: loads });
+          it('adds', () => { expect(add(2, 3)).toBe(5); expect(loads).toBe(1); });
+          it('keeps positive', () => { expect(unusedBranch(1)).toBe(1); });
+          it('sums', () => { expect(loop(4)).toBe(6); });`,
+      });
+      const lane = await project.startLane(context);
+      const killed = lane.mutant('src/math.ts', 'a - b');
+      const survived = lane.mutant('src/math.ts', 'x >= 0');
+      const endless = lane.mutant('src/math.ts', 'i--');
+      const reply = await lane.evidenceBatch('tests/math.test.ts', [
+        { mutant: killed, selection: { kind: 'tests', tests: ['adds'] } },
+        { mutant: survived, selection: { kind: 'tests', tests: ['keeps positive'] } },
+        {
+          mutant: endless,
+          selection: { kind: 'tests', tests: ['sums'] },
+          stepBudget: { outsideTests: 100, tests: { sums: 50 } },
+        },
+      ]);
+      equal(reply.results.length, 3);
+      const [first, second, third] = reply.results;
+      ok(first?.outcome?.kind === 'failed');
+      equal(first.outcome.test, 'adds');
+      deepEqual(second?.outcome, { kind: 'passed' });
+      deepEqual(third?.outcome, { kind: 'over-budget', limit: 'steps' });
+    });
+
+    test('discards suspected kills after state poisoning so they fall back cleanly', async (context) => {
+      const project = new StockProject(context, {
+        'vitest.config.ts': `export default { test: { environment: 'node' } };`,
+        'src/poison.ts': `
+          let poisoned = 0;
+          export const check = (flag: number) => {
+            if (flag > 0) poisoned = 1;
+            return poisoned;
+          };
+          export const innocent = (x: number) => x + 1;`,
+        'tests/poison.test.ts': `
+          import { expect, it } from 'vitest';
+          import { check, innocent } from '../src/poison';
+          it('stays clean', () => {
+            expect(check(0)).toBe(0);
+            expect(innocent(1)).toBe(2);
+          });`,
+      });
+      const lane = await project.startLane(context);
+      const poisoner = lane.mutant('src/poison.ts', 'flag >= 0');
+      const victim = lane.mutant('src/poison.ts', 'x - 1');
+      const reply = await lane.evidenceBatch('tests/poison.test.ts', [
+        { mutant: poisoner, selection: { kind: 'tests', tests: ['stays clean'] } },
+        { mutant: victim, selection: { kind: 'tests', tests: ['stays clean'] } },
+      ]);
+      const [first, second] = reply.results;
+      ok(first?.outcome?.kind === 'failed');
+      equal(second?.outcome, null);
+    });
+  });
 });

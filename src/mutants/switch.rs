@@ -1,7 +1,7 @@
 use oxc::allocator::ArenaVec;
 use oxc::ast::ast::{
     Argument, BinaryOperator, BindingIdentifier, Expression, IdentifierName, IdentifierReference,
-    Program, SimpleAssignmentTarget, Statement, UpdateOperator,
+    LogicalOperator, Program, SimpleAssignmentTarget, Statement, UpdateOperator,
 };
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::VisitJs;
@@ -152,9 +152,30 @@ pub fn count_step<'a>(
     Statement::new_if_statement(SPAN, test, stop, within_budget, builder)
 }
 
+pub fn count_step_expression<'a>(builder: &AstBuilder<'a>) -> Expression<'a> {
+    let (steps, budget) = (next_step(builder), field(BUDGET, builder));
+    let test = Expression::new_binary_expression(
+        SPAN,
+        steps,
+        BinaryOperator::GreaterThan,
+        budget,
+        builder,
+    );
+    let stop = helper_call(OVER_BUDGET, [], builder);
+    Expression::new_logical_expression(SPAN, test, LogicalOperator::And, stop, builder)
+}
+
 pub fn is_step(statement: &Statement<'_>) -> bool {
     let Statement::IfStatement(step) = statement else {
         return false;
     };
     matches!(&step.test, Expression::BinaryExpression(test) if is_field(&test.right, BUDGET))
+}
+
+pub fn is_step_expression(expression: &Expression<'_>) -> bool {
+    let Expression::LogicalExpression(step) = expression else {
+        return false;
+    };
+    step.operator == LogicalOperator::And
+        && matches!(&step.left, Expression::BinaryExpression(test) if is_field(&test.right, BUDGET))
 }

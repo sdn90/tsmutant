@@ -10,7 +10,8 @@ use crate::suite::file::TestFileId;
 use crate::workers::error::WorkerError;
 use crate::workers::process::{Answer, WorkerExit, WorkerLaunch, WorkerProcess};
 use crate::workers::protocol::{
-    BaselineReply, Command, EvidenceReply, EvidenceRun, ProcessState, Reply, RequestedRun,
+    BaselineReply, Command, EvidenceBatchReply, EvidenceBatchRun, EvidenceReply, EvidenceRun,
+    ProcessState, Reply, RequestedRun,
 };
 use crate::workers::run_loop::RunLoop;
 
@@ -73,6 +74,20 @@ impl Worker {
         let run = RequestedRun::Evidence(run);
         self.ask(run_loop, run, limit, |reply| match reply {
             Reply::Evidence(reply) => Some((reply.request, reply)),
+            _ => None,
+        })
+    }
+
+    pub fn evidence_batch(
+        &mut self,
+        run_loop: RunLoop,
+        run: EvidenceBatchRun<'_>,
+        wall_clock_limit: Duration,
+    ) -> Result<Exchange<EvidenceBatchReply>, WorkerError> {
+        let limit = wall_clock_limit + run_loop.answer_grace();
+        let run = RequestedRun::EvidenceBatch(run);
+        self.ask(run_loop, run, limit, |reply| match reply {
+            Reply::EvidenceBatch(reply) => Some((reply.request, reply)),
             _ => None,
         })
     }

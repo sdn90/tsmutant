@@ -98,9 +98,10 @@ fn each_iteration_counts_one_step_and_changes_nothing_else() {
         ]);
         let original = &observed[0];
         assert_eq!(original.steps, 0, "{name}");
+        assert_eq!(observed[1].steps, observed[2].steps, "{name}");
         for build in &observed[1..] {
             assert_eq!(build.plain(), original.plain(), "{name}");
-            assert_eq!(build.steps, original.events.len() as u64, "{name}");
+            assert!(build.steps >= original.events.len() as u64, "{name}");
             assert!(build.stopped_at.is_empty(), "{name}");
         }
     }
@@ -110,23 +111,27 @@ fn each_iteration_counts_one_step_and_changes_nothing_else() {
 fn a_low_budget_stops_at_the_first_iteration_above_it() {
     for &(name, mode, source) in EACH_ITERATION_LOGS_ONCE {
         let builds = builds(mode, source);
-        let original = observe(&[run(mode, &builds.original, 0, HIGH_BUDGET)]).remove(0);
-        let iterations = original.events.len() as u64;
-        let runs: Vec<_> = (0..iterations)
+        let observed_full = observe(&[
+            run(mode, &builds.original, 0, HIGH_BUDGET),
+            run(mode, &builds.mutant, 0, HIGH_BUDGET),
+        ]);
+        let original = &observed_full[0];
+        let total_steps = observed_full[1].steps;
+        let runs: Vec<_> = (0..total_steps)
             .flat_map(|budget| {
                 [&builds.mutant, &builds.baseline].map(|code| run(mode, code, 0, budget))
             })
             .collect();
         for (index, stopped) in observe(&runs).iter().enumerate() {
             let budget = index as u64 / 2;
+            let first_stop = stopped
+                .events_at_first_stop
+                .unwrap_or_else(|| panic!("{name}, budget {budget}: did not stop"))
+                as usize;
+            assert!(first_stop as u64 <= budget, "{name}, budget {budget}");
             assert_eq!(
-                stopped.events_at_first_stop,
-                Some(budget),
-                "{name}, budget {budget}"
-            );
-            assert_eq!(
-                stopped.events[..budget as usize],
-                original.events[..budget as usize],
+                stopped.events[..first_stop],
+                original.events[..first_stop],
                 "{name}, budget {budget}"
             );
             assert_eq!(
@@ -189,6 +194,14 @@ fn an_endless_mutant_ends_by_its_budget() {
             "log([3].map((n) => { while (n > 0) n--; return n }).slice(0))",
             "UpdateOperator",
         ),
+        (
+            "const f = (n) => (n === 0 ? 0 : f(n - 1)); log(f(3))",
+            "ArithmeticOperator",
+        ),
+        (
+            "let left = 3; const next = () => ({ value: 0, done: left-- === 0 }); log(Array.from({ [Symbol.iterator]: () => ({ next }) }).length)",
+            "UpdateOperator",
+        ),
     ];
     for (source, mutator) in endless {
         let builds = builds(Mode::Strict, source);
@@ -216,21 +229,28 @@ fn a_catch_in_user_code_hides_one_error_but_not_the_next_step() {
         (
             caught_in_an_outer_loop,
             vec![6, 7],
+            5,
             "OverBudget: more than 5 loop steps",
         ),
-        (caught_outside_each_loop, vec![6, 7, 8], "returned"),
+        (
+            caught_outside_each_loop,
+            vec![6, 7],
+            4,
+            "OverBudget: more than 5 loop steps",
+        ),
         (
             caught_in_the_same_loop,
             vec![6],
+            5,
             "OverBudget: more than 5 loop steps",
         ),
     ];
-    for (source, stopped_at, end) in cases {
+    for (source, stopped_at, expected_events, end) in cases {
         let builds = builds(Mode::Strict, source);
         let runs = [&builds.mutant, &builds.baseline].map(|code| run(Mode::Strict, code, 0, 5));
         for observed in observe(&runs) {
             assert_eq!(observed.stopped_at, stopped_at, "{source}");
-            assert_eq!(observed.events.len(), 5, "{source}");
+            assert_eq!(observed.events.len(), expected_events, "{source}");
             assert_eq!(observed.end["outcome"], end, "{source}");
         }
     }

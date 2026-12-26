@@ -16,7 +16,7 @@ pub struct RunCost {
 impl RunCost {
     pub fn new(reach: &Reach, wall: Duration) -> Self {
         Self {
-            steps: reach.steps.saturating_add(reach.evaluations),
+            steps: reach.steps,
             timers: reach.timers,
             wall,
         }

@@ -2,6 +2,7 @@ use oxc::allocator::{Allocator, TakeIn};
 use oxc::ast::ast::*;
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{VisitJsMut, walk_js_mut};
+use oxc::span::SPAN;
 
 use crate::mutants::switch;
 
@@ -45,6 +46,25 @@ impl<'a> VisitJsMut<'a> for StepCounter<'a> {
             None => {}
         }
     }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &mut ArrowFunctionExpression<'a>) {
+        if arrow.body.as_expression().is_none() {
+            walk_js_mut::walk_arrow_function_expression(self, arrow);
+            return;
+        }
+        self.visit_formal_parameters(&mut arrow.params);
+        let expr = arrow.body.as_expression_mut().unwrap();
+        self.visit_expression(expr);
+        let original = expr.take_in(&self.allocator);
+        let step = switch::count_step_expression(&self.builder);
+        *expr = Expression::new_sequence_expression(SPAN, [step, original], &self.builder);
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        walk_js_mut::walk_function_body(self, body);
+        let step = switch::count_step(None, &self.builder);
+        body.statements.insert(0, step);
+    }
 }
 
 struct StepRemover<'a> {
@@ -69,5 +89,29 @@ impl<'a> VisitJsMut<'a> for StepRemover<'a> {
             _ => {}
         }
         walk_js_mut::walk_statement(self, statement);
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &mut ArrowFunctionExpression<'a>) {
+        if arrow.body.as_expression().is_none() {
+            walk_js_mut::walk_arrow_function_expression(self, arrow);
+            return;
+        }
+        self.visit_formal_parameters(&mut arrow.params);
+        let expr = arrow.body.as_expression_mut().unwrap();
+        if let Expression::SequenceExpression(seq) = expr
+            && seq.expressions.len() == 2
+            && switch::is_step_expression(&seq.expressions[0])
+        {
+            let original = seq.expressions[1].take_in(&self.allocator);
+            *expr = original;
+        }
+        self.visit_expression(expr);
+    }
+
+    fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+        if body.statements.first().is_some_and(switch::is_step) {
+            body.statements.remove(0);
+        }
+        walk_js_mut::walk_function_body(self, body);
     }
 }

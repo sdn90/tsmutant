@@ -1,4 +1,6 @@
 import type {
+  BatchMutant,
+  BatchMutantResult,
   CompletedBaseline,
   CountsByTest,
   EvidenceOutcome,
@@ -26,11 +28,18 @@ export interface EvidencePlan extends PlanInOneProject {
   readonly overrunSignal: string;
 }
 
-export type RunPlan = BaselinePlan | EvidencePlan;
+export interface EvidenceBatchPlan extends PlanInOneProject {
+  readonly kind: 'evidence-batch';
+  readonly mutants: readonly BatchMutant[];
+  readonly overrunSignal: string;
+}
+
+export type RunPlan = BaselinePlan | EvidencePlan | EvidenceBatchPlan;
 
 export type RunResult =
   | { readonly kind: 'baseline'; readonly outcome: CompletedBaseline }
-  | { readonly kind: 'evidence'; readonly outcome: EvidenceOutcome; readonly steps: number };
+  | { readonly kind: 'evidence'; readonly outcome: EvidenceOutcome; readonly steps: number }
+  | { readonly kind: 'evidence-batch'; readonly results: readonly BatchMutantResult[] };
 
 export type RunReport = RunResult & {
   readonly tests: readonly TestId[];

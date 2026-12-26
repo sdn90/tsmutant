@@ -30,7 +30,22 @@ export interface EvidenceCommand {
   readonly wallClockLimitMs: number;
 }
 
-export type Command = BaselineCommand | EvidenceCommand;
+export interface BatchMutant {
+  readonly mutant: MutantId;
+  readonly selection: TestSelection;
+  readonly knownFailing: readonly TestId[];
+  readonly stepBudget: CountsByTest;
+}
+
+export interface EvidenceBatchCommand {
+  readonly kind: 'evidence-batch';
+  readonly request: number;
+  readonly file: number;
+  readonly mutants: readonly BatchMutant[];
+  readonly wallClockLimitMs: number;
+}
+
+export type Command = BaselineCommand | EvidenceCommand | EvidenceBatchCommand;
 
 export interface Reach {
   readonly reached: readonly MutantId[];
@@ -102,7 +117,22 @@ export interface EvidenceReply extends ProcessorUse {
   readonly process: ProcessState;
 }
 
-export type Reply = { readonly kind: 'ready' } | BaselineReply | EvidenceReply;
+export interface BatchMutantResult {
+  readonly mutant: MutantId;
+  readonly outcome: EvidenceOutcome | null;
+  readonly steps: number;
+}
+
+export interface EvidenceBatchReply extends ProcessorUse {
+  readonly kind: 'evidence-batch';
+  readonly request: number;
+  readonly results: readonly BatchMutantResult[];
+  readonly loadMs: number;
+  readonly wallMs: number;
+  readonly process: ProcessState;
+}
+
+export type Reply = { readonly kind: 'ready' } | BaselineReply | EvidenceReply | EvidenceBatchReply;
 
 function parseSelection(value: unknown, path: string): TestSelection {
   const selection = object(value, path);
@@ -125,14 +155,34 @@ function parseCountsByTest(value: unknown, path: string): CountsByTest {
   };
 }
 
+function parseBatchMutant(value: unknown, path: string): BatchMutant {
+  const item = object(value, path);
+  return {
+    mutant: positive(item['mutant'], `${path}.mutant`),
+    selection: parseSelection(item['selection'], `${path}.selection`),
+    knownFailing: list(text)(item['knownFailing'], `${path}.knownFailing`),
+    stepBudget: parseCountsByTest(item['stepBudget'], `${path}.stepBudget`),
+  };
+}
+
 export function parseCommand(line: string): Command {
   const command = object(json(line, 'command'), 'command');
-  const kind = oneOf('baseline', 'evidence')(command['kind'], 'command.kind');
+  const kind = oneOf('baseline', 'evidence', 'evidence-batch')(command['kind'], 'command.kind');
   const target = {
     request: count(command['request'], 'command.request'),
     file: count(command['file'], 'command.file'),
   };
   if (kind === 'baseline') return { kind, ...target };
+  if (kind === 'evidence-batch') {
+    const mutants = list(parseBatchMutant)(command['mutants'], 'command.mutants');
+    if (mutants.length === 0) throw new MalformedInput('command.mutants: expected at least one mutant');
+    return {
+      kind,
+      ...target,
+      mutants,
+      wallClockLimitMs: positive(command['wallClockLimitMs'], 'command.wallClockLimitMs'),
+    };
+  }
   return {
     kind,
     ...target,

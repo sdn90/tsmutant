@@ -112,7 +112,10 @@ export async function projectsOfTestFiles(
   return new Map([...projects].map(([testFile, ofFile]) => [testFile, [...ofFile].sort(byName)]));
 }
 
-const canKeepWorkerAfter: Record<RunReport['outcome']['kind'], boolean> = {
+const canKeepWorkerAfter: Record<
+  Exclude<RunReport, { readonly kind: 'evidence-batch' }>['outcome']['kind'],
+  boolean
+> = {
   completed: true,
   passed: true,
   failed: true,
@@ -158,7 +161,11 @@ export class StockInstance {
     const hasClearEnd =
       run.kind === 'reported' &&
       run.unhandledErrors.length === 0 &&
-      canKeepWorkerAfter[run.report.outcome.kind];
+      (run.report.kind === 'evidence-batch'
+        ? run.report.results.every(
+            ({ outcome }) => outcome !== null && canKeepWorkerAfter[outcome.kind],
+          )
+        : canKeepWorkerAfter[run.report.outcome.kind]);
     if (choice.kind === 'kept' && !hasClearEnd) choice.worker.retire();
     return run;
   }

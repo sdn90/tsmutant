@@ -130,6 +130,10 @@ impl CompletedRun {
         })
     }
 
+    pub fn has_concurrent_groups(&self) -> bool {
+        !self.concurrent_groups.is_empty()
+    }
+
     pub fn reached(&self) -> BTreeSet<NonZeroU32> {
         reached_mutants(&self.tests, &self.outside_tests)
     }

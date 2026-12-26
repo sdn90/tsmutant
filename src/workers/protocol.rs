@@ -18,6 +18,24 @@ pub struct Command<'c> {
 pub enum RequestedRun<'c> {
     Baseline { file: TestFileId },
     Evidence(EvidenceRun<'c>),
+    EvidenceBatch(EvidenceBatchRun<'c>),
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceBatchRun<'c> {
+    pub file: TestFileId,
+    pub mutants: &'c [BatchMutant<'c>],
+    pub wall_clock_limit_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchMutant<'c> {
+    pub mutant: NonZeroU32,
+    pub selection: TestSelection<'c>,
+    pub known_failing: &'c [TestName],
+    pub step_budget: &'c CountsByTest,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -80,6 +98,7 @@ pub enum Reply {
     Ready,
     Baseline(BaselineReply),
     Evidence(EvidenceReply),
+    EvidenceBatch(EvidenceBatchReply),
 }
 
 impl Reply {
@@ -88,6 +107,7 @@ impl Reply {
             Self::Ready => ProcessState::Clean,
             Self::Baseline(reply) => reply.process,
             Self::Evidence(reply) => reply.process,
+            Self::EvidenceBatch(reply) => reply.process,
         }
     }
 }
@@ -207,6 +227,26 @@ pub struct EvidenceReply {
     pub load_ms: f64,
     pub wall_ms: f64,
     pub process: ProcessState,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceBatchReply {
+    pub request: u32,
+    pub results: Vec<BatchMutantResult>,
+    pub cpu_ms: f64,
+    pub idle_ms: f64,
+    pub load_ms: f64,
+    pub wall_ms: f64,
+    pub process: ProcessState,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchMutantResult {
+    pub mutant: NonZeroU32,
+    pub outcome: Option<EvidenceOutcome>,
+    pub steps: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
