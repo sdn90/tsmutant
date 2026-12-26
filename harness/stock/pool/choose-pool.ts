@@ -4,7 +4,11 @@ import { KeptWorker } from './kept-worker.ts';
 import type { WorkerLife } from './kept-worker.ts';
 import { checkKeptWorker } from './start-check.ts';
 
-type VitestNode = Pick<typeof import('vitest/node'), 'ForksPoolWorker' | 'ThreadsPoolWorker'>;
+type PoolWorkerConstructor = new (options: Parameters<PoolRunnerInitializer['createPoolWorker']>[0]) => ReturnType<PoolRunnerInitializer['createPoolWorker']>;
+
+type VitestNode = Pick<typeof import('vitest/node'), 'ForksPoolWorker' | 'ThreadsPoolWorker'> & {
+  readonly VmForksPoolWorker?: PoolWorkerConstructor;
+};
 
 export type PoolChoice =
   | {
@@ -15,7 +19,7 @@ export type PoolChoice =
   | { readonly kind: 'stock'; readonly reason: string; readonly vitest: 'usable' | 'stuck' };
 
 export function projectPool(
-  { ForksPoolWorker, ThreadsPoolWorker }: VitestNode,
+  { ForksPoolWorker, ThreadsPoolWorker, VmForksPoolWorker }: VitestNode,
   { config }: TestProject,
 ): PoolRunnerInitializer | undefined {
   switch (config.pool) {
@@ -23,6 +27,10 @@ export function projectPool(
       return { name: 'forks', createPoolWorker: (options) => new ForksPoolWorker(options) };
     case 'threads':
       return { name: 'threads', createPoolWorker: (options) => new ThreadsPoolWorker(options) };
+    case 'vmForks':
+      return VmForksPoolWorker !== undefined
+        ? { name: 'vmForks', createPoolWorker: (options) => new VmForksPoolWorker(options) }
+        : undefined;
     default:
       return config.poolRunner?.name === config.pool ? config.poolRunner : undefined;
   }

@@ -12,6 +12,9 @@ export function workerReuse(pool: string, environment: string): WorkerReuse {
   if (renewedPools.has(pool) && renewedEnvironments.has(environment)) {
     return { kind: 'renewed for each run' };
   }
+  if (pool === 'vmForks') {
+    return { kind: 'kept as it is' };
+  }
   if (pool === cloudflarePool) {
     return {
       kind: 'new worker for each run',

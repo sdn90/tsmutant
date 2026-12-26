@@ -19,6 +19,7 @@ pub enum RequestedRun<'c> {
     Baseline { file: TestFileId },
     Evidence(EvidenceRun<'c>),
     EvidenceBatch(EvidenceBatchRun<'c>),
+    Visit(VisitRun<'c>),
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -36,6 +37,23 @@ pub struct BatchMutant<'c> {
     pub selection: TestSelection<'c>,
     pub known_failing: &'c [TestName],
     pub step_budget: &'c CountsByTest,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitTrial<'c> {
+    pub mutant: NonZeroU32,
+    pub selection: TestSelection<'c>,
+    pub step_budget: &'c CountsByTest,
+    pub wall_clock_limit_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitRun<'c> {
+    pub file: TestFileId,
+    pub known_failing: &'c [TestName],
+    pub trials: &'c [VisitTrial<'c>],
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -99,6 +117,7 @@ pub enum Reply {
     Baseline(BaselineReply),
     Evidence(EvidenceReply),
     EvidenceBatch(EvidenceBatchReply),
+    Visit(VisitReply),
 }
 
 impl Reply {
@@ -108,8 +127,48 @@ impl Reply {
             Self::Baseline(reply) => reply.process,
             Self::Evidence(reply) => reply.process,
             Self::EvidenceBatch(reply) => reply.process,
+            Self::Visit(reply) => reply.process,
         }
     }
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitReply {
+    pub request: u32,
+    pub trials: Vec<VisitTrialReply>,
+    pub cpu_ms: f64,
+    pub idle_ms: f64,
+    pub load_ms: f64,
+    pub wall_ms: f64,
+    pub process: ProcessState,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitTrialReply {
+    pub mutant: NonZeroU32,
+    pub outcome: VisitTrialOutcome,
+    pub steps: u64,
+    pub wall_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum VisitTrialOutcome {
+    NeedsSeparateLoad {
+        #[allow(dead_code)]
+        kind: NeedsSeparateLoadKind,
+        #[allow(dead_code)]
+        reason: String,
+    },
+    Evidence(EvidenceOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NeedsSeparateLoadKind {
+    NeedsSeparateLoad,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -181,6 +240,8 @@ pub enum FailedPart {
 pub struct Reach {
     pub reached: Vec<NonZeroU32>,
     pub differing: Vec<NonZeroU32>,
+    #[serde(default)]
+    pub deferred: Vec<NonZeroU32>,
     pub steps: u64,
     pub evaluations: u64,
     pub timers: u64,
@@ -191,6 +252,7 @@ impl Reach {
     pub fn is_same_path_as(&self, other: &Self) -> bool {
         self.reached == other.reached
             && self.differing == other.differing
+            && self.deferred == other.deferred
             && self.steps == other.steps
     }
 
@@ -204,6 +266,7 @@ impl Reach {
         Some(Self {
             reached: renumbered(self.reached)?,
             differing: renumbered(self.differing)?,
+            deferred: renumbered(self.deferred)?,
             ..self
         })
     }

@@ -7,6 +7,8 @@ import type {
   MutantId,
   TestId,
   TestSelection,
+  VisitTrial,
+  VisitTrialReply,
 } from '../../protocol.ts';
 import type { ProcessorTime } from './host.ts';
 
@@ -34,12 +36,20 @@ export interface EvidenceBatchPlan extends PlanInOneProject {
   readonly overrunSignal: string;
 }
 
-export type RunPlan = BaselinePlan | EvidencePlan | EvidenceBatchPlan;
+export interface VisitPlan extends PlanInOneProject {
+  readonly kind: 'visit';
+  readonly knownFailing: readonly TestId[];
+  readonly trials: readonly VisitTrial[];
+  readonly overrunSignal: string;
+}
+
+export type RunPlan = BaselinePlan | EvidencePlan | EvidenceBatchPlan | VisitPlan;
 
 export type RunResult =
   | { readonly kind: 'baseline'; readonly outcome: CompletedBaseline }
   | { readonly kind: 'evidence'; readonly outcome: EvidenceOutcome; readonly steps: number }
-  | { readonly kind: 'evidence-batch'; readonly results: readonly BatchMutantResult[] };
+  | { readonly kind: 'evidence-batch'; readonly results: readonly BatchMutantResult[] }
+  | { readonly kind: 'visit'; readonly trials: readonly VisitTrialReply[] };
 
 export type RunReport = RunResult & {
   readonly tests: readonly TestId[];

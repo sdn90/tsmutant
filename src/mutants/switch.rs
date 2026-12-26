@@ -18,6 +18,8 @@ pub const TRUTH: &str = "truth";
 pub const STEPS: &str = "steps";
 pub const BUDGET: &str = "budget";
 pub const OVER_BUDGET: &str = "overBudget";
+pub const LITERAL: &str = "literal";
+pub const SPREAD: &str = "spread";
 
 pub fn is_name_taken(program: &Program<'_>) -> bool {
     let mut uses = SwitchNameUses { found: false };
@@ -57,6 +59,26 @@ pub fn is_field(expression: &Expression<'_>, name: &str) -> bool {
 
 fn number<'a>(id: MutantId, builder: &AstBuilder<'a>) -> Expression<'a> {
     Expression::new_numeric_literal(SPAN, f64::from(id.0.get()), None, builder)
+}
+
+pub fn number_expr<'a>(id: MutantId, builder: &AstBuilder<'a>) -> Expression<'a> {
+    number(id, builder)
+}
+
+pub fn literal<'a>(
+    object: Expression<'a>,
+    fields: Expression<'a>,
+    whole_ids: Expression<'a>,
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    helper_call(LITERAL, [object, fields, whole_ids], builder)
+}
+
+pub fn spread<'a>(
+    arguments: ArenaVec<'a, Argument<'a>>,
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    Expression::new_call_expression(SPAN, field(SPREAD, builder), None, arguments, false, builder)
 }
 
 fn helper_call<'a>(

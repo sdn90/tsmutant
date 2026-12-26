@@ -8,6 +8,7 @@ import { recordEvidenceBatch } from './batch.ts';
 import { recordEvidence } from './evidence.ts';
 import { testHost } from './host.ts';
 import type { RunPlan, RunReport, RunResult } from './plan.ts';
+import { recordVisit } from './visit.ts';
 
 export interface RunRecord {
   readonly mutantSwitch: MutantSwitch;
@@ -28,7 +29,9 @@ if (plan !== undefined) {
       ? recordBaseline(file, plan, highestMutant)
       : plan.kind === 'evidence-batch'
         ? recordEvidenceBatch(file, plan)
-        : recordEvidence(file, plan);
+        : plan.kind === 'visit'
+          ? recordVisit(file, plan)
+          : recordEvidence(file, plan);
   Object.assign(globalThis, { __tsmutant: record.mutantSwitch });
   const processorTime = testHost.startProcessorMeter();
   const endsWithoutDuration = new Set(['fail', 'skip', 'todo']);

@@ -6,7 +6,7 @@ use oxc::span::{GetSpan, SPAN, Span};
 
 use crate::mutants::id::MutantId;
 use crate::mutants::site::{Comparison, ExpressionMutant, RemovalKind, SiteTable};
-use crate::mutants::{spine, steps, switch};
+use crate::mutants::{carriers, spine, steps, switch};
 
 pub fn mutant_build<'a>(
     allocator: &'a Allocator,
@@ -195,6 +195,71 @@ impl<'a> Instrumenter<'a, '_> {
 impl<'a> VisitJsMut<'a> for Instrumenter<'a, '_> {
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
         let sites = self.sites;
+        let expr_span = expression.span();
+        if matches!(self.build, Build::Baseline)
+            && let Expression::ObjectExpression(object) = expression
+        {
+            if carriers::has_spread(object) {
+                walk_js_mut::walk_object_expression(self, object);
+                let mut value = carriers::rewrite_spread(&self.builder, object);
+                if let Some(mutants) = sites.expressions.get(&expr_span) {
+                    let reach =
+                        switch::reach(mutants.iter().map(|mutant| mutant.id), &self.builder);
+                    value = Expression::new_sequence_expression(
+                        expr_span,
+                        [reach, value],
+                        &self.builder,
+                    );
+                }
+                *expression = value;
+                return;
+            }
+            if carriers::can_carry_object(object, sites) {
+                let field_mutants =
+                    carriers::collect_inert_field_mutants(self.allocator, object, sites);
+                let whole_mutants = sites.expressions.get(&expr_span).map(Vec::as_slice);
+                let whole_ids = carriers::whole_object_mutant_ids(whole_mutants);
+                let non_whole_mutants: Vec<_> = whole_mutants
+                    .into_iter()
+                    .flatten()
+                    .filter(|mutant| !whole_ids.contains(&mutant.id))
+                    .map(|mutant| mutant.id)
+                    .collect();
+                for property in &mut object.properties {
+                    if let ObjectPropertyKind::ObjectProperty(prop) = property {
+                        let is_carried = carriers::is_inert_literal(&prop.value)
+                            && sites
+                                .expressions
+                                .get(&prop.value.span())
+                                .is_some_and(|mutants| {
+                                    mutants
+                                        .iter()
+                                        .all(|mutant| carriers::is_inert_literal(&mutant.replacement))
+                                });
+                        if !is_carried {
+                            walk_js_mut::walk_object_property(self, prop);
+                        }
+                    }
+                }
+                let owned = expression.take_in(&self.allocator);
+                let mut wrapped = carriers::wrap_observed_object(
+                    &self.builder,
+                    owned,
+                    field_mutants,
+                    &whole_ids,
+                );
+                if !non_whole_mutants.is_empty() {
+                    let reach = switch::reach(non_whole_mutants, &self.builder);
+                    wrapped = Expression::new_sequence_expression(
+                        expr_span,
+                        [reach, wrapped],
+                        &self.builder,
+                    );
+                }
+                *expression = wrapped;
+                return;
+            }
+        }
         match (sites.expressions.get(&expression.span()), self.build) {
             (None, _) => walk_js_mut::walk_expression(self, expression),
             (Some(mutants), Build::Mutant) => self.switch_expression(expression, mutants),

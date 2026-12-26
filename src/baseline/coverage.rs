@@ -21,6 +21,40 @@ struct ReachInAllFiles {
     needed: BTreeMap<TestFileId, CoveringSet>,
 }
 
+pub fn load_observed_mutants(
+    measured: &BTreeMap<TestFileId, MeasuredFile>,
+) -> BTreeMap<MutantId, BTreeSet<TestFileId>> {
+    let mut observed: BTreeMap<MutantId, BTreeSet<TestFileId>> = BTreeMap::new();
+    for (&file, measurement) in measured {
+        if let MeasuredFile::Repeatable(run) = measurement {
+            for &mutant in &run.outside_tests.differing {
+                observed.entry(MutantId(mutant)).or_default().insert(file);
+            }
+        }
+    }
+    observed
+}
+
+pub fn apply_reaching_only(coverage: &mut BTreeMap<MutantId, Coverage>) {
+    for entry in coverage.values_mut() {
+        if let Coverage::Needed(needed) = entry {
+            let updated = needed
+                .iter()
+                .map(|(file, covering)| {
+                    let next = match covering {
+                        CoveringSet::Subset(tests) => CoveringSet::ReachingOnly(tests.clone()),
+                        other => other.clone(),
+                    };
+                    (file, next)
+                })
+                .collect();
+            if let Some(files) = NeededFiles::new(updated) {
+                *needed = files;
+            }
+        }
+    }
+}
+
 pub fn coverage_by_mutant(
     mutants: impl IntoIterator<Item = MutantId>,
     imports: &MutantsInImports,
@@ -78,10 +112,16 @@ fn reach_in_file(run: &CompletedRun) -> BTreeMap<MutantId, ReachInFile> {
             let reach = reaches.entry(MutantId(mutant)).or_default();
             reach.tests.push(name.clone());
         }
+        for &mutant in &test.reach.deferred {
+            reaches.entry(MutantId(mutant)).or_default();
+        }
     }
     for &mutant in &run.outside_tests.reached {
         let reach = reaches.entry(MutantId(mutant)).or_default();
         reach.is_reached_outside_tests = true;
+    }
+    for &mutant in &run.outside_tests.deferred {
+        reaches.entry(MutantId(mutant)).or_default();
     }
     let differing: BTreeSet<NonZeroU32> = run
         .tests

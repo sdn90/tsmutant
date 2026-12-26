@@ -99,6 +99,10 @@ pub fn plan_runs(
                 covering_runs.push(BaselineRun::new(file, baseline, selected));
                 whole_runs.push(BaselineRun::new(file, baseline, whole));
             }
+            CoveringSet::ReachingOnly(tests) => {
+                let selected = SelectedTests::Covering(tests.clone());
+                covering_runs.push(BaselineRun::new(file, baseline, selected));
+            }
         }
     }
     for runs in [&mut covering_runs, &mut whole_runs] {

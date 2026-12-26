@@ -14,6 +14,9 @@ import type {
   EvidenceReply,
   ProcessState,
   TestId,
+  VisitCommand,
+  VisitReply,
+  VisitTrialReply,
 } from '../protocol.ts';
 import { combine, reachNothing } from '../run/baseline.ts';
 import type { BaselineSwitch } from '../run/switch.ts';
@@ -159,6 +162,77 @@ export class StockLane {
         kind: 'evidence-batch',
         request: command.request,
         results: unrun(),
+        ...processorUse(noCost),
+        process: clean,
+      };
+    }
+  }
+
+  async visit(command: VisitCommand): Promise<VisitReply> {
+    const fallbackTrials = (reason: 'no-fork' | 'crashed'): VisitTrialReply[] =>
+      command.trials.map(({ mutant }) => ({
+        mutant,
+        outcome: { kind: 'needs-separate-load', reason },
+        steps: 0,
+        wallMs: 0,
+      }));
+    try {
+      const testFile = this.#testFile(command.file);
+      const instance = await this.open('mutant');
+      const projects = instance.projectsOf(testFile);
+      if (projects.length !== 1) {
+        return {
+          kind: 'visit',
+          request: command.request,
+          trials: fallbackTrials('no-fork'),
+          ...processorUse(noCost),
+          process: clean,
+        };
+      }
+      const [project] = projects;
+      const overrun = new StepOverrun();
+      this.#overrun = overrun;
+      const plan: RunPlan = {
+        kind: 'visit',
+        knownFailing: command.knownFailing,
+        trials: command.trials,
+        overrunSignal: overrun.signal,
+        earlierTests: [],
+        isLastProject: true,
+      };
+      const totalLimitMs = command.trials.reduce(
+        (sum, trial) => sum + trial.wallClockLimitMs,
+        loadGraceMs,
+      );
+      const laneCpu = process.cpuUsage();
+      const run = await instance.run(project!, testFile, plan, {
+        loadMs: totalLimitMs,
+        testsMs: totalLimitMs,
+      });
+      const cost = addCost(noCost, run, process.cpuUsage(laneCpu));
+      if (run.kind === 'reported' && run.report.kind === 'visit') {
+        return {
+          kind: 'visit',
+          request: command.request,
+          trials: run.report.trials,
+          ...processorUse(cost),
+          process: clean,
+        };
+      }
+      const processState = run.kind === 'stopped' && run.vitest === 'stuck' ? stuck : clean;
+      return {
+        kind: 'visit',
+        request: command.request,
+        trials: fallbackTrials('crashed'),
+        ...processorUse(cost),
+        process: processState,
+      };
+    } catch {
+      await this.close();
+      return {
+        kind: 'visit',
+        request: command.request,
+        trials: fallbackTrials('crashed'),
         ...processorUse(noCost),
         process: clean,
       };

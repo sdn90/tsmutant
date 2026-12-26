@@ -44,6 +44,7 @@ try {
       baseline: (command) => lane.baseline(command),
       evidence: (command) => lane.evidence(command),
       evidenceBatch: (command) => lane.evidenceBatch(command),
+      visit: (command) => lane.visit(command),
     },
     endWithTestWorkers,
   );

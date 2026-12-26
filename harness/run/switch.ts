@@ -1,3 +1,10 @@
+import {
+  observeLiteral,
+  patchCopyBuiltins,
+  spreadObserved,
+  type FieldMutant,
+  type ObservationHost,
+} from '../observe/carriers.ts';
 import type { MutantId } from '../protocol.ts';
 import type { ReachRecorder } from './reach.ts';
 
@@ -5,13 +12,20 @@ export class StepBudgetExceeded extends Error {
   override name = 'StepBudgetExceeded';
 }
 
-type RecordHelpers = Pick<ReachRecorder, 'reach' | 'binary' | 'truth'>;
+type RecordHelpers = Pick<ReachRecorder, 'reach' | 'binary' | 'truth' | 'defer' | 'observe'>;
 
 export interface MutantSwitch extends Partial<RecordHelpers> {
+  record: boolean;
   active: MutantId | 0;
   steps: number;
   budget: number;
   readonly overBudget: () => never;
+  readonly literal: <T extends Record<PropertyKey, unknown>>(
+    target: T,
+    fields: readonly FieldMutant[],
+    wholeIds?: readonly MutantId[],
+  ) => T;
+  readonly spread: (...sources: readonly unknown[]) => Record<PropertyKey, unknown>;
 }
 
 export interface BaselineSwitch extends MutantSwitch {
@@ -21,7 +35,10 @@ export interface BaselineSwitch extends MutantSwitch {
   moduleEnded?: () => void;
 }
 
+const noop = (): void => {};
+
 class BaselineSwitchState implements BaselineSwitch {
+  record = true;
   active: MutantId | 0 = 0;
   steps = 0;
   budget = Number.POSITIVE_INFINITY;
@@ -32,11 +49,28 @@ class BaselineSwitchState implements BaselineSwitch {
   readonly #reach: RecordHelpers['reach'];
   readonly binary: RecordHelpers['binary'];
   readonly truth: RecordHelpers['truth'];
+  readonly defer: RecordHelpers['defer'];
+  readonly observe: RecordHelpers['observe'];
+  readonly #host: ObservationHost;
 
-  constructor({ reach, binary, truth }: RecordHelpers) {
+  constructor({ reach, binary, truth, defer, observe }: RecordHelpers) {
+    patchCopyBuiltins();
     this.#reach = reach;
     this.binary = binary;
     this.truth = truth;
+    this.defer = defer;
+    this.observe = observe;
+    const self = this;
+    this.#host = {
+      get record() {
+        return self.record;
+      },
+      get active() {
+        return self.active;
+      },
+      defer,
+      observe,
+    };
   }
 
   overBudget(): never {
@@ -47,23 +81,61 @@ class BaselineSwitchState implements BaselineSwitch {
     this.evaluations += ids.length;
     this.#reach(...ids);
   }
+
+  literal<T extends Record<PropertyKey, unknown>>(
+    target: T,
+    fields: readonly FieldMutant[],
+    wholeIds: readonly MutantId[] = [],
+  ): T {
+    return observeLiteral(target, fields, wholeIds, this.#host);
+  }
+
+  spread(...sources: readonly unknown[]): Record<PropertyKey, unknown> {
+    return spreadObserved(this.#host, ...sources);
+  }
 }
 
 class EvidenceSwitch implements MutantSwitch {
+  record = false;
   active: MutantId | 0;
   readonly #onOverBudget: () => void;
   steps = 0;
   budget: number;
+  readonly #host: ObservationHost;
 
   constructor(active: MutantId | 0, budget: number, onOverBudget: () => void) {
+    patchCopyBuiltins();
     this.active = active;
     this.budget = budget;
     this.#onOverBudget = onOverBudget;
+    const self = this;
+    this.#host = {
+      get record() {
+        return self.record;
+      },
+      get active() {
+        return self.active;
+      },
+      defer: noop,
+      observe: noop,
+    };
   }
 
   overBudget(): never {
     this.#onOverBudget();
     throw new StepBudgetExceeded(`The run used more than ${this.budget} steps`);
+  }
+
+  literal<T extends Record<PropertyKey, unknown>>(
+    target: T,
+    fields: readonly FieldMutant[],
+    wholeIds: readonly MutantId[] = [],
+  ): T {
+    return observeLiteral(target, fields, wholeIds, this.#host);
+  }
+
+  spread(...sources: readonly unknown[]): Record<PropertyKey, unknown> {
+    return spreadObserved(this.#host, ...sources);
   }
 }
 

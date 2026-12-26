@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use serde_json::{Value, json};
 
 use crate::baseline::cost::milliseconds;
-use crate::baseline::coverage::coverage_by_mutant;
+use crate::baseline::coverage::{apply_reaching_only, coverage_by_mutant, load_observed_mutants};
 use crate::baseline::file::MeasuredFile;
 use crate::baseline::imports::{MutantsInImports, mutants_in_imports};
 use crate::baseline::run::{CompletedRun, ExclusionReason};
@@ -346,4 +346,38 @@ fn work_that_is_time_sensitive_in_one_of_two_runs_makes_its_failures_suspect() {
             assert_eq!(file.time_sensitivity(), expected);
         }
     }
+}
+
+#[test]
+fn deferred_mutants_without_observation_never_differ_and_test_observations_stay_scoped() {
+    let mut outside_deferred = outside(&[], &[]);
+    outside_deferred["deferred"] = json!([1, 2]);
+    let file = repeatable(
+        &[passed("a", &[2], &[2]), passed("b", &[], &[])],
+        &outside_deferred,
+    );
+    assert_eq!(
+        coverage(2, &BTreeMap::new(), [(FIRST, file)]),
+        [Coverage::NeverDiffers, needed([(FIRST, subset(&["a"]))])]
+    );
+}
+
+#[test]
+fn load_observed_and_reaching_only_helpers_transform_coverage() {
+    let file = repeatable(
+        &[passed("a", &[1], &[1]), passed("b", &[], &[])],
+        &outside(&[2], &[2]),
+    );
+    let measured = BTreeMap::from([(FIRST, file)]);
+    let observed = load_observed_mutants(&measured);
+    assert!(observed.contains_key(&mutant(2)));
+    assert!(!observed.contains_key(&mutant(1)));
+
+    let mut cov = coverage_by_mutant((1..=2).map(mutant), &BTreeMap::new(), &measured);
+    apply_reaching_only(&mut cov);
+    assert_eq!(
+        cov[&mutant(1)],
+        needed([(FIRST, CoveringSet::ReachingOnly(vec!["a".into()]))])
+    );
+    assert_eq!(cov[&mutant(2)], needed([(FIRST, CoveringSet::Whole)]));
 }

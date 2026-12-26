@@ -22,7 +22,7 @@ use crate::oracle::interrupt::Interrupt;
 use crate::oracle::report::OracleReport;
 use crate::oracle::request::{MutantSelection, OracleRequest};
 use crate::oracle::run::run_oracle;
-use crate::run::{RunError, RunRequest, run_project};
+use crate::run::{EvidenceMode, LoadMutants, RunError, RunRequest, run_project};
 use crate::workers::run_loop::LoopChoice;
 use crate::workers::settings::read_test_files;
 
@@ -60,6 +60,20 @@ enum Command {
             help = "What runs the test files"
         )]
         run_loop: LoopChoice,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = LoadMutants::Run,
+            help = "Whether to run or ignore mutants observed during module load and setup"
+        )]
+        load_mutants: LoadMutants,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = EvidenceMode::Whole,
+            help = "Whole runs the full file after covering tests pass; reaching runs only reaching tests"
+        )]
+        evidence: EvidenceMode,
         #[arg(
             long,
             value_name = "FILE",
@@ -341,6 +355,8 @@ fn execute(command: Command) -> Result<(), CommandError> {
             selection,
             jobs,
             run_loop,
+            load_mutants,
+            evidence,
             report,
             trace,
             diff,
@@ -354,6 +370,8 @@ fn execute(command: Command) -> Result<(), CommandError> {
             let request = RunRequest {
                 mutate: &selection.mutate,
                 run_loop,
+                load_mutants,
+                evidence,
                 jobs,
                 report: &report,
                 trace: trace.as_deref(),

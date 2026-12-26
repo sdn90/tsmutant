@@ -327,7 +327,7 @@ impl<'r> TestNumbers<'r> {
             .iter()
             .flat_map(|(file, covering)| match covering {
                 CoveringSet::Whole => self.0[&file].values().map(usize::to_string).collect(),
-                CoveringSet::Subset(tests) => tests
+                CoveringSet::Subset(tests) | CoveringSet::ReachingOnly(tests) => tests
                     .iter()
                     .filter_map(|test| self.id(file, test))
                     .collect::<Vec<_>>(),

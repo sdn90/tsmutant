@@ -9,12 +9,13 @@ macro_rules! embedded {
     };
 }
 
-const FILES: [(&str, &str); 79] = embedded![
+const FILES: [(&str, &str); 83] = embedded![
     "build/manifest.ts",
     "harness.ts",
     "modules/externals.ts",
     "modules/graph.ts",
     "modules/instances.ts",
+    "observe/carriers.ts",
     "package.json",
     "parse.ts",
     "protocol.ts",
@@ -77,8 +78,11 @@ const FILES: [(&str, &str); 79] = embedded![
     "stock/run/setup.ts",
     "stock/run/test-bodies.ts",
     "stock/run/test-ids.ts",
+    "stock/run/visit.ts",
     "stock/settings/imports.ts",
     "stock/settings/resolve.ts",
+    "stock/snapshot/file-snapshot.ts",
+    "stock/snapshot/fork.ts",
     "stock/step-overrun.ts",
     "stock/worker.ts",
     "vitest/environment.ts",

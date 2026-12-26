@@ -11,7 +11,7 @@ use crate::workers::error::WorkerError;
 use crate::workers::process::{Answer, WorkerExit, WorkerLaunch, WorkerProcess};
 use crate::workers::protocol::{
     BaselineReply, Command, EvidenceBatchReply, EvidenceBatchRun, EvidenceReply, EvidenceRun,
-    ProcessState, Reply, RequestedRun,
+    ProcessState, Reply, RequestedRun, VisitReply, VisitRun,
 };
 use crate::workers::run_loop::RunLoop;
 
@@ -88,6 +88,20 @@ impl Worker {
         let run = RequestedRun::EvidenceBatch(run);
         self.ask(run_loop, run, limit, |reply| match reply {
             Reply::EvidenceBatch(reply) => Some((reply.request, reply)),
+            _ => None,
+        })
+    }
+
+    pub fn visit(
+        &mut self,
+        run_loop: RunLoop,
+        run: VisitRun<'_>,
+        wall_clock_limit: Duration,
+    ) -> Result<Exchange<VisitReply>, WorkerError> {
+        let limit = wall_clock_limit + run_loop.answer_grace();
+        let run = RequestedRun::Visit(run);
+        self.ask(run_loop, run, limit, |reply| match reply {
+            Reply::Visit(reply) => Some((reply.request, reply)),
             _ => None,
         })
     }

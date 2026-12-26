@@ -92,6 +92,7 @@ pub struct CoveringSelection {
 pub enum CoveringSet {
     Whole,
     Subset(Vec<TestName>),
+    ReachingOnly(Vec<TestName>),
 }
 
 impl CoveringSet {
@@ -99,6 +100,7 @@ impl CoveringSet {
         match self {
             Self::Whole => &[Selection::Whole],
             Self::Subset(_) => &[Selection::Covering, Selection::Whole],
+            Self::ReachingOnly(_) => &[Selection::Covering],
         }
     }
 }
@@ -117,7 +119,7 @@ impl NeededFiles {
 
     fn without(&self, unusable: &[&CoveringSelection]) -> Self {
         let usable = |file, covering: &CoveringSet| match covering {
-            CoveringSet::Subset(tests)
+            CoveringSet::Subset(tests) | CoveringSet::ReachingOnly(tests)
                 if unusable
                     .iter()
                     .any(|selection| selection.file == file && selection.tests == *tests) =>

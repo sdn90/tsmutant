@@ -1,11 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
 use std::ops::ControlFlow;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::baseline::cost::{ProcessorUse, milliseconds};
+use crate::baseline::coverage::load_observed_mutants;
 use crate::baseline::file::MeasuredFile;
 use crate::baseline::relevance::RelevanceOfStockFiles;
 use crate::baseline::routes::StockFiles;
@@ -20,11 +21,14 @@ use crate::suite::file::TestFileId;
 use crate::verdict::{Coverage, CoveringSelection};
 use crate::workers::error::WorkerError;
 use crate::workers::pool::{Exchange, Progress, WorkItems, Worker, WorkerPool};
-use crate::workers::protocol::{BatchMutant, EvidenceBatchRun, EvidenceRun};
+use crate::workers::protocol::{
+    BatchMutant, EvidenceBatchRun, EvidenceRun, VisitRun, VisitTrial, VisitTrialOutcome,
+};
 use crate::workers::run_loop::RunLoop;
 
 pub const START_OF_STOCK_LANE: Duration = Duration::from_secs(2);
 const STOCK_BATCH_SIZE: usize = 32;
+const VISIT_BATCH_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunTotals {
@@ -95,6 +99,153 @@ pub fn run_mutants(
         known,
         log: Mutex::new(RunLog::default()),
     };
+    let load_observed = load_observed_mutants(measured);
+    let mut by_stock_file: BTreeMap<TestFileId, Vec<OpenMutant>> = BTreeMap::new();
+    let mut rest = vec![];
+    for item in open {
+        let next = item.next_run();
+        let can_visit = next.run_loop == RunLoop::Stock
+            && !load_observed.contains_key(&next.mutant)
+            && known.find(next.file, Some(next.mutant), &next.tests).is_none();
+        if can_visit {
+            by_stock_file.entry(next.file).or_default().push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    let mut visit_batches: VecDeque<(TestFileId, Vec<OpenMutant>)> = VecDeque::new();
+    for (file, mut group) in by_stock_file {
+        if group.len() < 2 {
+            rest.extend(group);
+            continue;
+        }
+        while !group.is_empty() {
+            let take = group.len().min(VISIT_BATCH_SIZE);
+            let batch: Vec<_> = group.drain(..take).collect();
+            if batch.len() >= 2 {
+                visit_batches.push_back((file, batch));
+            } else {
+                rest.extend(batch);
+            }
+        }
+    }
+    open = rest;
+    if !visit_batches.is_empty() {
+        let visit_work = WorkItems {
+            busy: visit_batches,
+            sleeping: VecDeque::new(),
+        };
+        let batch_results = pool.run_all(visit_work, |worker, (file, batch)| {
+            let known_failing = batch[0].next_run().known_failing.clone();
+            let trials: Vec<_> = batch
+                .iter()
+                .map(|item| {
+                    let run = item.next_run();
+                    let wall_clock = run.budget.wall_clock.as_millis();
+                    VisitTrial {
+                        mutant: run.mutant.0,
+                        selection: run.tests.for_worker(),
+                        step_budget: &run.budget.steps,
+                        wall_clock_limit_ms: wall_clock.try_into().unwrap_or(u64::MAX),
+                    }
+                })
+                .collect();
+            let total_limit: Duration = batch
+                .iter()
+                .map(|item| item.next_run().budget.wall_clock)
+                .sum();
+            let request = VisitRun {
+                file,
+                known_failing: &known_failing,
+                trials: &trials,
+            };
+            let started = Instant::now();
+            let exchange = worker.visit(RunLoop::Stock, request, total_limit)?;
+            let elapsed = started.elapsed();
+            let Exchange::Replied(reply) = exchange else {
+                return Ok(Progress::Finished((vec![], vec![], batch)));
+            };
+            let mut by_mutant: BTreeMap<_, _> = reply
+                .trials
+                .into_iter()
+                .map(|trial| (MutantId(trial.mutant), trial))
+                .collect();
+            let mut closed_out = vec![];
+            let mut suspected_out = vec![];
+            let mut open_out = vec![];
+            let mut executed = 0u32;
+            for item in batch {
+                let run = item.next_run().clone();
+                let Some(trial) = by_mutant.remove(&run.mutant) else {
+                    open_out.push(item);
+                    continue;
+                };
+                match trial.outcome {
+                    VisitTrialOutcome::NeedsSeparateLoad { .. } => open_out.push(item),
+                    VisitTrialOutcome::Evidence(outcome) => {
+                        executed += 1;
+                        let end = RunEnd::Outcome(outcome.clone());
+                        if !end.is_suspect_failure(&run) {
+                            phase
+                                .log()
+                                .outcomes
+                                .record(run.file, Some(run.mutant), &run.tests, &outcome);
+                        }
+                        match item.after(end) {
+                            MutantWork::Closed(closed) => closed_out.push(closed),
+                            MutantWork::Open(next) | MutantWork::Interrupted(next) => {
+                                open_out.push(next);
+                            }
+                            MutantWork::Suspected(suspect) => {
+                                let is_first = claimed_checks
+                                    .lock()
+                                    .expect("a worker thread does not panic")
+                                    .insert(suspect.covering().clone());
+                                let check = if is_first {
+                                    let end = phase.run(
+                                        worker,
+                                        suspect.run(),
+                                        RunPurpose::SelectionCheck,
+                                        true,
+                                    )?;
+                                    Some(Usability::from_run_with_no_mutant(&end))
+                                } else {
+                                    None
+                                };
+                                suspected_out.push((suspect, check));
+                            }
+                        }
+                    }
+                }
+            }
+            if executed > 0 {
+                let mut log = phase.log();
+                log.totals.runs += executed;
+                log.totals.worker += elapsed;
+                log.totals.load += milliseconds(reply.load_ms);
+                log.totals.tests += milliseconds(reply.wall_ms - reply.load_ms);
+            }
+            Ok(Progress::Finished((closed_out, suspected_out, open_out)))
+        })?;
+        let mut suspects = vec![];
+        for (closed_out, suspected_out, open_out) in batch_results {
+            mutants.extend(closed_out);
+            open.extend(open_out);
+            for (suspect, check) in suspected_out {
+                if let Some(usability) = check {
+                    selections.insert(suspect.covering().clone(), usability);
+                }
+                suspects.push(suspect);
+            }
+        }
+        for suspect in suspects {
+            let usability = selections[suspect.covering()];
+            match suspect.judge(usability) {
+                ControlFlow::Continue(next) => open.push(next),
+                ControlFlow::Break(closed) => mutants.push(closed),
+            }
+        }
+    }
     while !open.is_empty() || !single_only.is_empty() {
         let work = batched_work_items(
             mem::take(&mut open),
@@ -278,6 +429,7 @@ pub fn work_items(
         .map(|(expected, _)| expected.idle)
         .sum();
     sleeping.sort_by_key(|&(expected, _)| Reverse(expected.idle));
+    busy.sort_by_key(|(_, open)| (open.next_run().run_loop, open.next_run().file));
     if sleep_in_stock < START_OF_STOCK_LANE * sleeping_workers {
         let longest_first: Vec<_> = sleeping
             .extract_if(.., |mutant| needs_stock(mutant))

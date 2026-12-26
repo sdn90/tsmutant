@@ -18,14 +18,18 @@ export const reachNothing: Reach = {
 const union = (left: readonly MutantId[], right: readonly MutantId[]): MutantId[] =>
   [...new Set([...left, ...right])].sort((first, second) => first - second);
 
-export const combine = (left: Reach, right: Reach): Reach => ({
-  reached: union(left.reached, right.reached),
-  differing: union(left.differing, right.differing),
-  steps: left.steps + right.steps,
-  evaluations: left.evaluations + right.evaluations,
-  timers: left.timers + right.timers,
-  isTimeSensitive: left.isTimeSensitive || right.isTimeSensitive,
-});
+export const combine = (left: Reach, right: Reach): Reach => {
+  const deferred = union(left.deferred ?? [], right.deferred ?? []);
+  return {
+    reached: union(left.reached, right.reached),
+    differing: union(left.differing, right.differing),
+    ...(deferred.length > 0 && { deferred }),
+    steps: left.steps + right.steps,
+    evaluations: left.evaluations + right.evaluations,
+    timers: left.timers + right.timers,
+    isTimeSensitive: left.isTimeSensitive || right.isTimeSensitive,
+  };
+};
 
 export class BaselineMeasurement implements LifeCycleObserver {
   readonly #recorder: ReachRecorder;

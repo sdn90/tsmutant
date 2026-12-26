@@ -10,6 +10,7 @@ import type {
 } from 'vitest/node';
 
 import type { JsonObject } from '../../parse.ts';
+import { forkWorkerExecArgv } from '../snapshot/fork.ts';
 import { parsePoolRequest, parseWorkerAnswer, workerAnswer } from './messages.ts';
 import type { PoolRequestWithContext } from './messages.ts';
 import { workerReuse } from './worker-reuse.ts';
@@ -124,9 +125,13 @@ export class KeptWorker implements PoolRunnerInitializer {
     const reuse = workerReuse(this.#pool.name, options.environment.name);
     if (reuse.kind === 'new worker for each run') this.#newWorkerReasons.add(reuse.reason);
     const isRenewed = reuse.kind === 'renewed for each run';
+    const forkArgs =
+      process.platform !== 'win32' && (this.#pool.name === 'forks' || this.#pool.name === 'vmForks')
+        ? forkWorkerExecArgv
+        : [];
     const execArgv = isRenewed
-      ? [...options.execArgv, '--expose-internals', '--import', preload]
-      : options.execArgv;
+      ? [...options.execArgv, ...forkArgs, '--expose-internals', '--import', preload]
+      : [...options.execArgv, ...forkArgs];
     const inner = this.#pool.createPoolWorker({ ...options, execArgv });
     const worker: LiveWorker = {
       inner,

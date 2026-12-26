@@ -12,7 +12,10 @@ use globset::Glob;
 use tempfile::TempDir;
 use thiserror::Error;
 
-use crate::baseline::coverage::{coverage_by_mutant, incomplete_files_by_mutant};
+use crate::baseline::coverage::{
+    apply_reaching_only, coverage_by_mutant, incomplete_files_by_mutant, load_observed_mutants,
+};
+use crate::verdict::{Coverage, IncompleteFiles};
 use crate::baseline::relevance::RelevanceOfStockFiles;
 use crate::baseline::routes::RoutedBaseline;
 use crate::changes::error::ChangesError;
@@ -53,9 +56,25 @@ pub enum RunError {
     Trace { path: PathBuf, error: io::Error },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum LoadMutants {
+    #[default]
+    Run,
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum EvidenceMode {
+    #[default]
+    Whole,
+    Reaching,
+}
+
 pub struct RunRequest<'r> {
     pub mutate: &'r [Glob],
     pub run_loop: LoopChoice,
+    pub load_mutants: LoadMutants,
+    pub evidence: EvidenceMode,
     pub jobs: NonZeroUsize,
     pub report: &'r Path,
     pub trace: Option<&'r Path>,
@@ -145,7 +164,21 @@ pub fn run_project(
     let mut pool = WorkerPool::new(request.jobs, directory.path());
     let suite = suite.measure(plan, &mut pool, &mut times)?;
     let measured = &suite.baseline.measured;
-    let coverage = coverage_by_mutant(mutants.iter().copied(), &suite.imports, measured);
+    let mut coverage = coverage_by_mutant(mutants.iter().copied(), &suite.imports, measured);
+    let ignored_load_mutants = if request.load_mutants == LoadMutants::Ignore {
+        let observed = load_observed_mutants(measured);
+        for mutant in observed.keys() {
+            if let Some(entry) = coverage.get_mut(mutant) {
+                *entry = Coverage::NotReached;
+            }
+        }
+        observed
+    } else {
+        BTreeMap::new()
+    };
+    if request.evidence == EvidenceMode::Reaching {
+        apply_reaching_only(&mut coverage);
+    }
     let finished = timed(&mut times.mutants, || {
         let relevance = RelevanceOfStockFiles::new(&build.manifest, measured, &suite.stock_files);
         run_mutants(
@@ -176,7 +209,18 @@ pub fn run_project(
         stock_files,
         ..
     } = suite;
-    let incomplete = incomplete_files_by_mutant(&imports, baseline.incomplete_files());
+    let mut incomplete = incomplete_files_by_mutant(&imports, baseline.incomplete_files());
+    for (mutant, files) in ignored_load_mutants {
+        if let Some(existing) = incomplete.remove(&mutant) {
+            let mut merged: BTreeSet<_> = existing.iter().collect();
+            merged.extend(files);
+            if let Some(combined) = IncompleteFiles::new(merged) {
+                incomplete.insert(mutant, combined);
+            }
+        } else if let Some(added) = IncompleteFiles::new(files) {
+            incomplete.insert(mutant, added);
+        }
+    }
     let ProjectBuild { manifest, .. } = build;
     let baseline = RoutedBaseline::new(baseline, stock_files);
     let results = RunResults::new(scope, manifest, baseline, coverage, &incomplete, finished);

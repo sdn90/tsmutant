@@ -45,11 +45,27 @@ export interface EvidenceBatchCommand {
   readonly wallClockLimitMs: number;
 }
 
-export type Command = BaselineCommand | EvidenceCommand | EvidenceBatchCommand;
+export interface VisitTrial {
+  readonly mutant: MutantId;
+  readonly selection: TestSelection;
+  readonly stepBudget: CountsByTest;
+  readonly wallClockLimitMs: number;
+}
+
+export interface VisitCommand {
+  readonly kind: 'visit';
+  readonly request: number;
+  readonly file: number;
+  readonly knownFailing: readonly TestId[];
+  readonly trials: readonly VisitTrial[];
+}
+
+export type Command = BaselineCommand | EvidenceCommand | EvidenceBatchCommand | VisitCommand;
 
 export interface Reach {
   readonly reached: readonly MutantId[];
   readonly differing: readonly MutantId[];
+  readonly deferred?: readonly MutantId[];
   readonly steps: number;
   readonly evaluations: number;
   readonly timers: number;
@@ -132,7 +148,35 @@ export interface EvidenceBatchReply extends ProcessorUse {
   readonly process: ProcessState;
 }
 
-export type Reply = { readonly kind: 'ready' } | BaselineReply | EvidenceReply | EvidenceBatchReply;
+export type VisitTrialOutcome =
+  | EvidenceOutcome
+  | {
+      readonly kind: 'needs-separate-load';
+      readonly reason: 'no-fork' | 'active-handle' | 'crashed' | 'null-branch-failed';
+    };
+
+export interface VisitTrialReply {
+  readonly mutant: MutantId;
+  readonly outcome: VisitTrialOutcome;
+  readonly steps: number;
+  readonly wallMs: number;
+}
+
+export interface VisitReply extends ProcessorUse {
+  readonly kind: 'visit';
+  readonly request: number;
+  readonly trials: readonly VisitTrialReply[];
+  readonly loadMs: number;
+  readonly wallMs: number;
+  readonly process: ProcessState;
+}
+
+export type Reply =
+  | { readonly kind: 'ready' }
+  | BaselineReply
+  | EvidenceReply
+  | EvidenceBatchReply
+  | VisitReply;
 
 function parseSelection(value: unknown, path: string): TestSelection {
   const selection = object(value, path);
@@ -165,9 +209,22 @@ function parseBatchMutant(value: unknown, path: string): BatchMutant {
   };
 }
 
+function parseVisitTrial(value: unknown, path: string): VisitTrial {
+  const trial = object(value, path);
+  return {
+    mutant: positive(trial['mutant'], `${path}.mutant`),
+    selection: parseSelection(trial['selection'], `${path}.selection`),
+    stepBudget: parseCountsByTest(trial['stepBudget'], `${path}.stepBudget`),
+    wallClockLimitMs: positive(trial['wallClockLimitMs'], `${path}.wallClockLimitMs`),
+  };
+}
+
 export function parseCommand(line: string): Command {
   const command = object(json(line, 'command'), 'command');
-  const kind = oneOf('baseline', 'evidence', 'evidence-batch')(command['kind'], 'command.kind');
+  const kind = oneOf('baseline', 'evidence', 'evidence-batch', 'visit')(
+    command['kind'],
+    'command.kind',
+  );
   const target = {
     request: count(command['request'], 'command.request'),
     file: count(command['file'], 'command.file'),
@@ -181,6 +238,14 @@ export function parseCommand(line: string): Command {
       ...target,
       mutants,
       wallClockLimitMs: positive(command['wallClockLimitMs'], 'command.wallClockLimitMs'),
+    };
+  }
+  if (kind === 'visit') {
+    return {
+      kind,
+      ...target,
+      knownFailing: list(text)(command['knownFailing'], 'command.knownFailing'),
+      trials: list(parseVisitTrial)(command['trials'], 'command.trials'),
     };
   }
   return {

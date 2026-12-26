@@ -113,7 +113,7 @@ export async function projectsOfTestFiles(
 }
 
 const canKeepWorkerAfter: Record<
-  Exclude<RunReport, { readonly kind: 'evidence-batch' }>['outcome']['kind'],
+  Extract<RunReport, { readonly outcome: unknown }>['outcome']['kind'],
   boolean
 > = {
   completed: true,
@@ -161,11 +161,13 @@ export class StockInstance {
     const hasClearEnd =
       run.kind === 'reported' &&
       run.unhandledErrors.length === 0 &&
-      (run.report.kind === 'evidence-batch'
-        ? run.report.results.every(
-            ({ outcome }) => outcome !== null && canKeepWorkerAfter[outcome.kind],
-          )
-        : canKeepWorkerAfter[run.report.outcome.kind]);
+      (run.report.kind === 'visit'
+        ? true
+        : run.report.kind === 'evidence-batch'
+          ? run.report.results.every(
+              ({ outcome }) => outcome !== null && canKeepWorkerAfter[outcome.kind],
+            )
+          : canKeepWorkerAfter[run.report.outcome.kind]);
     if (choice.kind === 'kept' && !hasClearEnd) choice.worker.retire();
     return run;
   }
