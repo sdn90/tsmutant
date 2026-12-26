@@ -3,7 +3,7 @@ name = "tsmutant"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
-description = "A mutation tester for TypeScript projects that test with vitest"
+description = "Fast mutation testing for TypeScript projects that test with vitest"
 license = "MIT"
 publish = false
 

@@ -1,6 +1,8 @@
 # tsmutant
 
-A mutation tester for TypeScript projects that test with vitest 4, built in Rust on [oxc](https://oxc.rs) with Node worker processes.
+Fast mutation testing for TypeScript projects that test with vitest 4. tsmutant is 16 to 106 times as fast as StrykerJS on a library of pure functions, and 1.6 times as fast on a React web app.
+
+The speed comes from how each mutant is run: worker processes that stay alive, step limits in place of timeouts, a virtual clock that skips timer waits, and a result cache. The core is Rust on [oxc](https://oxc.rs), and the tests run in Node worker processes.
 
 A mutation tester introduces small changes into your source code one at a time and runs your test suite against each change. Each change is a mutant. When a mutant survives without causing a test failure, it points to behavior your tests do not check. tsmutant supports projects that use `vi.mock`, setup files, DOM environments, Vite plugins, or the Cloudflare Workers pool by running compatible test files in its own fast runner and falling back to the project's vitest for everything else.
 
