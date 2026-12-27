@@ -79,6 +79,7 @@ pub fn build_project_with_aliases(
                 module: module.clone(),
             })
             .collect(),
+        setup_files: files.setup_files.iter().cloned().collect(),
         mutants: numbered.records,
         modules_using_switch_name: numbered.modules_using_switch_name,
     };

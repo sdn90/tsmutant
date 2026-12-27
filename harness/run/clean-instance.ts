@@ -81,7 +81,10 @@ export async function withCleanInstance<Result>(
   session.start(() => modules.discard());
 
   const signals = new TestSignals();
-  const runner = vitest.createRunner(() => modules.load(specPath), signals);
+  const runner = vitest.createRunner((filepath, source) => {
+    if (source === 'setup') modules.forgetEvaluated(filepath);
+    return modules.load(filepath);
+  }, signals);
   const { handlerOf } = specApi;
   const lifeCycle = new LifeCycle({
     vitest,

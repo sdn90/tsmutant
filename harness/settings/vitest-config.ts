@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { UserConfig } from 'vite';
@@ -31,10 +32,30 @@ export interface ResolvedProject extends ProjectSettings {
 const isEmpty = (value: unknown): boolean =>
   value === undefined || value === null || value === false || Object.keys(value).length === 0;
 
-function unsupportedSettings(config: VitestConfig, version: string): string[] {
+const projectScript = /\.(?:[jt]sx?|m[jt]s)$/;
+
+function projectSetupFiles(root: string, listed: readonly string[]): readonly string[] | undefined {
+  const inProject = `${realpathSync.native(root)}${sep}`;
+  const setupFiles = listed
+    .filter((path) => existsSync(path))
+    .map((path) => realpathSync.native(path))
+    .filter(
+      (path) =>
+        path.startsWith(inProject) &&
+        !path.slice(inProject.length).split(sep).includes('node_modules') &&
+        projectScript.test(path),
+    );
+  return setupFiles.length === listed.length ? setupFiles : undefined;
+}
+
+function unsupportedSettings(
+  config: VitestConfig,
+  version: string,
+  setupFiles: readonly string[] | undefined,
+): string[] {
   const requirements: readonly (readonly [string, boolean])[] = [
     [`vitest ${version}`, Number.parseInt(version, 10) === supportedMajorVersion],
-    ['setupFiles', isEmpty(config.setupFiles)],
+    ['setupFiles', setupFiles !== undefined],
     ['globalSetup', isEmpty(config.globalSetup)],
     ['runner', config.runner === undefined],
     ['retry', !config.retry],
@@ -147,7 +168,8 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
   );
   const config = resolved.vitestConfig ?? (Reflect.get(resolved, 'test') as VitestConfig);
   const testFiles = await findTestFiles(directory, config);
-  const unsupported = unsupportedSettings(config, vitestNode.version);
+  const setupFiles = projectSetupFiles(root, config.setupFiles);
+  const unsupported = unsupportedSettings(config, vitestNode.version, setupFiles);
   return {
     testFiles,
     projectRefusal: unsupported[0] ?? ownPipeline[0] ?? null,
@@ -164,6 +186,8 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     hookTimeout: config.hookTimeout,
     maxConcurrency: config.maxConcurrency,
     hookOrder: config.sequence.hooks === 'list' ? 'list' : 'stack',
+    setupFiles: setupFiles ?? [],
+    setupFileOrder: config.sequence.setupFiles === 'parallel' ? 'parallel' : 'list',
     passWithNoTests: config.passWithNoTests ?? false,
     env: Object.fromEntries(
       Object.entries(config.env ?? {}).map(([name, value]) => [name, String(value)]),

@@ -100,7 +100,7 @@ test('the test files follow the include and exclude lists of the vitest config',
 test('a project setting that the harness cannot honour marks each file', async (context) => {
   const root = projectWithConfig(
     context,
-    `{ setupFiles: ['./setup.ts'], retry: 2, testTimeout: 123 }`,
+    `{ setupFiles: ['./missing-setup.ts'], retry: 2, testTimeout: 123 }`,
   );
 
   const { unsupported, testTimeout, environment } = await resolveProjectSettings(root);

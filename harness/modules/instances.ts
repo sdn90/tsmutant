@@ -54,6 +54,10 @@ export class ModuleInstances {
     this.#instances = new Map();
   }
 
+  forgetEvaluated(id: string): void {
+    if (this.#instances.get(id)?.isEvaluated) this.#instances.delete(id);
+  }
+
   load(id: string): Promise<object> {
     return Promise.resolve(this.#loadModule(id, undefined));
   }

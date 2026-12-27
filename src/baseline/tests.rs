@@ -318,6 +318,44 @@ fn a_test_file_has_the_mutants_of_all_modules_below_it() {
 }
 
 #[test]
+fn each_test_file_has_the_mutants_of_all_modules_below_the_setup_files() {
+    let module = |id: &str, imports: &[&str], mutants: Value| {
+        let dependencies: Vec<_> = imports
+            .iter()
+            .map(|id| json!({ "specifier": id, "module": id }))
+            .collect();
+        json!({
+            "id": id, "baseline": "", "mutant": "",
+            "dependencies": dependencies, "mutants": mutants,
+        })
+    };
+    let manifest: Manifest = serde_json::from_value(json!({
+        "root": "/",
+        "modules": [
+            module("/a.spec.ts", &["/a.ts"], Value::Null),
+            module("/a.ts", &[], json!({ "first": 1, "count": 1 })),
+            module("/alone.spec.ts", &[], Value::Null),
+            module("/setup.ts", &["/state.ts"], json!({ "first": 2, "count": 1 })),
+            module("/state.ts", &["/a.ts"], json!({ "first": 3, "count": 1 })),
+            module("/unused.ts", &[], json!({ "first": 4, "count": 1 })),
+        ],
+        "testFiles": [{ "id": 0, "module": "/a.spec.ts" }, { "id": 1, "module": "/alone.spec.ts" }],
+        "setupFiles": ["/setup.ts"],
+        "mutants": [],
+    }))
+    .unwrap();
+    let first_mutants: Vec<_> = mutants_in_imports(&manifest)
+        .into_iter()
+        .map(|(file, ranges)| {
+            let mut first: Vec<_> = ranges.iter().map(|range| range.first.get()).collect();
+            first.sort_unstable();
+            (file.0, first)
+        })
+        .collect();
+    assert_eq!(first_mutants, [(0, vec![1, 2, 3]), (1, vec![1, 2, 3])]);
+}
+
+#[test]
 fn work_that_is_time_sensitive_in_one_of_two_runs_makes_its_failures_suspect() {
     let run = |sensitive: &[&str], steps: u64| {
         let marked = |name: &str, mut reach: Value| {

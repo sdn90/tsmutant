@@ -22,12 +22,14 @@ export interface SpecRunner {
   readonly closeSnapshots: () => void;
 }
 
+export type ImportFile = (filepath: string, source: 'collect' | 'setup') => Promise<unknown>;
+
 export interface ProjectVitest {
   readonly index: VitestIndex;
   readonly runner: RunnerPackage;
   readonly utilities: RunnerUtilities;
   readonly importMetaEnv: object;
-  readonly createRunner: (importSpec: () => Promise<unknown>, signals: TestSignals) => SpecRunner;
+  readonly createRunner: (importFile: ImportFile, signals: TestSignals) => SpecRunner;
 }
 
 const booleanVariables = new Set<string | symbol>(['DEV', 'PROD', 'SSR']);
@@ -83,9 +85,13 @@ export async function loadProjectVitest(
     maxConcurrency: settings.maxConcurrency,
     passWithNoTests: settings.passWithNoTests,
     includeTaskLocation: false,
-    setupFiles: [],
+    setupFiles: [...settings.setupFiles],
     tags: [],
-    sequence: { ...Object(sequence), hooks: settings.hookOrder, setupFiles: 'list' },
+    sequence: {
+      ...Object(sequence),
+      hooks: settings.hookOrder,
+      setupFiles: settings.setupFileOrder,
+    },
     snapshotOptions: {
       ...Object(snapshotOptions),
       updateSnapshot: 'none',
@@ -116,10 +122,10 @@ export async function loadProjectVitest(
     runner,
     utilities,
     importMetaEnv,
-    createRunner(importSpec, signals) {
+    createRunner(importFile, signals) {
       const stock = new index.TestRunner(config as never);
       Object.assign(stock, {
-        importFile: importSpec,
+        importFile,
         extendTaskContext: (context: TestContext) =>
           signals.attach(index.TestRunner.prototype.extendTaskContext.call(stock, context)),
         trace: (_name: string, attributes: unknown, body?: () => unknown) =>

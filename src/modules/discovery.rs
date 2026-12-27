@@ -26,9 +26,10 @@ const TEST_HELPER_DIRECTORIES: [&str; 6] = [
     "fixtures",
 ];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct SourceFiles {
     pub tests: BTreeSet<ModuleId>,
+    pub setup_files: BTreeSet<ModuleId>,
     pub mutated: BTreeMap<ModuleId, SourceType>,
 }
 
@@ -52,7 +53,22 @@ impl SourceFiles {
             .collect::<Result<BTreeSet<_>, _>>()?;
         let mut mutated = self.mutated;
         mutated.retain(|id, _| !tests.contains(id));
-        Ok(Self { tests, mutated })
+        Ok(Self {
+            tests,
+            setup_files: self.setup_files,
+            mutated,
+        })
+    }
+
+    pub fn with_setup_files(self, listed: Vec<PathBuf>) -> Result<Self, BuildError> {
+        let setup_files = listed
+            .into_iter()
+            .map(|file| ModuleId::from_path(&file).ok_or(BuildError::PathEncoding(file)))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            setup_files,
+            ..self
+        })
     }
 }
 
@@ -63,10 +79,7 @@ pub fn find_source_files(
 ) -> Result<SourceFiles, BuildError> {
     let test_files = test_file_matcher();
     let mutate_set = glob_set(mutate);
-    let mut found = SourceFiles {
-        tests: BTreeSet::new(),
-        mutated: BTreeMap::new(),
-    };
+    let mut found = SourceFiles::default();
     for Entry { path: file, kind } in entries_below(root.path(), build_directory)? {
         if !kind.is_file() {
             continue;
@@ -96,6 +109,7 @@ pub fn find_source_files(
 pub fn find_auto_source_files(
     root: &ProjectRoot,
     test_files: Vec<PathBuf>,
+    setup_files: &[PathBuf],
     coverage_include: Option<&[String]>,
     coverage_exclude: &[String],
     extra_files: &[PathBuf],
@@ -148,7 +162,8 @@ pub fn find_auto_source_files(
     let config_matcher = config_file_matcher();
     let is_excluded_helper = |file: &Path| {
         let inside = file.strip_prefix(root.path()).unwrap_or(file);
-        test_matcher.is_match(inside)
+        setup_files.iter().any(|setup_file| setup_file == file)
+            || test_matcher.is_match(inside)
             || config_matcher.is_match(inside)
             || inside.components().any(|component| {
                 component
@@ -157,11 +172,7 @@ pub fn find_auto_source_files(
                     .is_some_and(|name| TEST_HELPER_DIRECTORIES.contains(&name))
             })
     };
-    let mut sources = SourceFiles {
-        tests: BTreeSet::new(),
-        mutated: BTreeMap::new(),
-    }
-    .with_test_files(test_files)?;
+    let mut sources = SourceFiles::default().with_test_files(test_files)?;
 
     for file in extra_files {
         if !root.owns(file) || is_excluded_helper(file) {

@@ -18,6 +18,7 @@ fn project_with_mutants(numbers: &[u32]) -> Manifest {
         root: "/project".into(),
         modules: vec![],
         test_files: vec![],
+        setup_files: vec![],
         mutants: ids(numbers)
             .into_iter()
             .map(|MutantId(id)| MutantRecord {

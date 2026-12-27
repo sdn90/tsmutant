@@ -25,6 +25,8 @@ const nodeSettings: ProjectSettings = {
   hookTimeout: 10_000,
   maxConcurrency: 5,
   hookOrder: 'stack',
+  setupFiles: [],
+  setupFileOrder: 'list',
   passWithNoTests: false,
   env: {},
   runnerConfig: {
@@ -97,7 +99,11 @@ export async function startFixture(
     join(root, 'manifest.json'),
     JSON.stringify({ root, modules: entries, testFiles, mutants: [] }),
   );
-  writeFileSync(join(root, 'settings.json'), JSON.stringify({ ...nodeSettings, ...settings }));
+  const setupFiles = (settings.setupFiles ?? []).map((name) => join(root, name));
+  writeFileSync(
+    join(root, 'settings.json'),
+    JSON.stringify({ ...nodeSettings, ...settings, setupFiles }),
+  );
 
   const client = await WorkerClient.start(root, join(root, 'settings.json'));
   context.after(async () => {

@@ -141,6 +141,7 @@ pub fn run_project(
     })?;
     let ResolvedSuite {
         test_files,
+        fast_setup_files,
         coverage,
         aliases,
         plan,
@@ -159,13 +160,15 @@ pub fn run_project(
                 find_auto_source_files(
                     project,
                     test_files,
+                    &fast_setup_files,
                     coverage.include.as_deref(),
                     &coverage.exclude,
                     &changed,
                     &aliases,
                 )?
             }
-        };
+        }
+        .with_setup_files(fast_setup_files)?;
         let build = build_project_with_aliases(project, &sources, &aliases, &build_directory)?;
         Ok::<_, RunError>((sources, build))
     })?;

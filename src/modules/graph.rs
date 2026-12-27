@@ -63,6 +63,7 @@ fn load_graph_with(
     let mut frontier: BTreeSet<ModuleId> = files
         .tests
         .iter()
+        .chain(&files.setup_files)
         .chain(files.mutated.keys())
         .cloned()
         .collect();

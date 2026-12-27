@@ -25,16 +25,25 @@ pub fn closures_in(graph: &ModuleGraph, files: &SourceFiles) -> BTreeMap<ModuleI
     files
         .tests
         .par_iter()
-        .map(|test_file| (test_file.clone(), closure_of(test_file, graph)))
+        .map(|test_file| {
+            (
+                test_file.clone(),
+                closure_of(test_file, &files.setup_files, graph),
+            )
+        })
         .collect()
 }
 
-fn closure_of(test_file: &ModuleId, graph: &ModuleGraph) -> ImportClosure {
+fn closure_of(
+    test_file: &ModuleId,
+    setup_files: &BTreeSet<ModuleId>,
+    graph: &ModuleGraph,
+) -> ImportClosure {
+    let mut pending: Vec<_> = setup_files.iter().chain([test_file]).collect();
     let mut closure = ImportClosure {
-        modules: BTreeSet::from([test_file.clone()]),
+        modules: pending.iter().copied().cloned().collect(),
         has_unsupported_import: false,
     };
-    let mut pending = vec![test_file];
     while let Some(id) = pending.pop() {
         for dependency in graph[id].dependencies() {
             match &dependency.target {

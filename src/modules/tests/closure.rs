@@ -10,12 +10,23 @@ use crate::modules::discovery::find_source_files;
 use crate::modules::project::ProjectRoot;
 
 fn closures(files: &[(&str, &str)]) -> BTreeMap<String, (BTreeSet<String>, bool)> {
+    closures_with_setup_files(files, &[])
+}
+
+fn closures_with_setup_files(
+    files: &[(&str, &str)],
+    setup_files: &[&str],
+) -> BTreeMap<String, (BTreeSet<String>, bool)> {
     let directory = TempDir::new().unwrap();
     for (name, text) in files {
         fs::write(directory.path().join(name), text).unwrap();
     }
     let root = ProjectRoot::open(directory.path()).unwrap();
-    let source_files = find_source_files(&root, &[Glob::new("**").unwrap()], None).unwrap();
+    let listed = setup_files.iter().map(|name| root.path().join(name));
+    let source_files = find_source_files(&root, &[Glob::new("**").unwrap()], None)
+        .unwrap()
+        .with_setup_files(listed.collect())
+        .unwrap();
     let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
     let names = |closure: ImportClosure| {
         let modules = closure.modules.iter().map(|id| name(id.path())).collect();
@@ -45,6 +56,27 @@ fn a_closure_holds_direct_indirect_and_cyclic_imports_of_its_test_file_only() {
     assert_eq!(
         closures["other.spec.ts"],
         (set(&["alone.ts", "other.spec.ts"]), true)
+    );
+}
+
+#[test]
+fn each_closure_holds_the_imports_of_the_setup_files() {
+    let files = [
+        ("a.spec.ts", "import './b';"),
+        ("other.spec.ts", "export {};"),
+        ("b.ts", "export {};"),
+        ("setup.ts", "import './c'; import './missing';"),
+        ("c.ts", "export {};"),
+    ];
+    let closures = closures_with_setup_files(&files, &["setup.ts"]);
+    let set = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    assert_eq!(
+        closures["a.spec.ts"],
+        (set(&["a.spec.ts", "b.ts", "c.ts", "setup.ts"]), true)
+    );
+    assert_eq!(
+        closures["other.spec.ts"],
+        (set(&["c.ts", "other.spec.ts", "setup.ts"]), true)
     );
 }
 

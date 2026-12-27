@@ -89,7 +89,7 @@ export class Harness {
     }
     const surroundings = await this.surroundings();
     const { session, pendingWork, clock } = surroundings;
-    if (await this.#graphs.baseline.prepare(spec.id)) surroundings.realm.expectChanges();
+    await this.#prepare(this.#graphs.baseline, spec, surroundings);
 
     const processorUse = startProcessorMeasurement();
     const started = now();
@@ -137,7 +137,7 @@ export class Harness {
     }
     const surroundings = await this.surroundings();
     const { session, pendingWork } = surroundings;
-    if (await this.#graphs.mutant.prepare(spec.id)) surroundings.realm.expectChanges();
+    await this.#prepare(this.#graphs.mutant, spec, surroundings);
 
     const processorUse = startProcessorMeasurement();
     const started = now();
@@ -214,6 +214,16 @@ export class Harness {
     })();
     const { steps } = mutantSwitch;
     return { ...reply, outcome, steps, timers, ...processorUse(), loadMs, wallMs: now() - started, process };
+  }
+
+  async #prepare(
+    graph: ModuleGraph,
+    spec: ModuleEntry,
+    { realm }: RunSurroundings,
+  ): Promise<void> {
+    for (const id of [...this.#settings.setupFiles, spec.id]) {
+      if (await graph.prepare(id)) realm.expectChanges();
+    }
   }
 
   async #collect(

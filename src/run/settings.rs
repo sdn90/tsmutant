@@ -18,6 +18,7 @@ pub struct RunSettings {
 
 pub struct ResolvedSuite {
     pub test_files: Vec<PathBuf>,
+    pub fast_setup_files: Vec<PathBuf>,
     pub coverage: CoverageGlobs,
     pub aliases: Vec<ModuleAlias>,
     pub plan: RoutePlan,
@@ -57,6 +58,7 @@ impl RunSettings {
             let plan = RoutePlan::AllInStock { loads, reason };
             Ok(ResolvedSuite {
                 test_files,
+                fast_setup_files: vec![],
                 coverage,
                 aliases: vec![],
                 plan,
@@ -77,6 +79,7 @@ impl RunSettings {
         };
         Ok(ResolvedSuite {
             test_files: settings.test_files,
+            fast_setup_files: settings.setup_files,
             coverage: CoverageGlobs {
                 include: settings.coverage_include,
                 exclude: settings.coverage_exclude,

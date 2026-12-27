@@ -50,7 +50,7 @@ fn read_setup_file(
         .ok_or(Refusal::NotAProjectModule)?;
     let files = SourceFiles {
         tests: BTreeSet::from([id.clone()]),
-        mutated: BTreeMap::new(),
+        ..SourceFiles::default()
     };
     let graph = load_graph(project, &files).map_err(|_| Refusal::NotAProjectModule)?;
     let closure = closures_in(&graph, &files)

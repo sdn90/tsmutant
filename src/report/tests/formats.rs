@@ -106,6 +106,7 @@ fn results() -> RunResults {
                     module: module(path),
                 })
                 .collect(),
+            setup_files: vec![],
             mutants,
             modules_using_switch_name: vec![],
         },

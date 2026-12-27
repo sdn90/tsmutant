@@ -95,8 +95,8 @@ The wrapper uses private messages of vitest 4. For this reason a start check com
 
 With `--run-loop auto`, a test file runs in the fast loop unless there is a reason that it cannot. There are 3 points where a file can go to the stock loop:
 
-1. The vitest config has a setting that the fast loop does not apply, such as `setupFiles` or a Vite plugin. All files go to stock vitest, and no fast worker starts.
-2. The test file or one of its static imports needs a feature that the fast loop lacks, such as `vi.mock` or a DOM environment.
+1. The vitest config has a setting that the fast loop does not apply, such as `globalSetup`, a Vite plugin, or a setup file that is not a script of the project. All files go to stock vitest, and no fast worker starts.
+2. The test file, a setup file or one of their static imports needs a feature that the fast loop lacks, such as `vi.mock` or a DOM environment.
 3. The fast baseline refuses the file, or one of its tests fails there with no mutant.
 
 The route is a property of the file, not of the mutant. A mutant that files of both loops reach gets evidence from both, and the verdict function joins it. The report records the loop of each file and the reason in `config.testFileLoops`.

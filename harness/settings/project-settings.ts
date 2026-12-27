@@ -9,6 +9,8 @@ export interface ProjectSettings {
   readonly hookTimeout: number;
   readonly maxConcurrency: number;
   readonly hookOrder: 'stack' | 'list';
+  readonly setupFiles: readonly string[];
+  readonly setupFileOrder: 'list' | 'parallel';
   readonly passWithNoTests: boolean;
   readonly env: Readonly<Record<string, string>>;
   readonly runnerConfig: JsonObject;
@@ -24,6 +26,11 @@ export function parseProjectSettings(source: string): ProjectSettings {
     hookTimeout: count(settings['hookTimeout'], 'settings.hookTimeout'),
     maxConcurrency: positive(settings['maxConcurrency'], 'settings.maxConcurrency'),
     hookOrder: oneOf('stack', 'list')(settings['hookOrder'], 'settings.hookOrder'),
+    setupFiles: list(text)(settings['setupFiles'] ?? [], 'settings.setupFiles'),
+    setupFileOrder: oneOf('list', 'parallel')(
+      settings['setupFileOrder'] ?? 'list',
+      'settings.setupFileOrder',
+    ),
     passWithNoTests: flag(settings['passWithNoTests'], 'settings.passWithNoTests'),
     env: Object.fromEntries(
       Object.entries(object(settings['env'], 'settings.env')).map(([name, value]) => [

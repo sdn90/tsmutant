@@ -60,8 +60,27 @@ impl Files {
     }
 
     fn keys_with_mutants_in(&self, mutated: &str, stock: Option<&StockLoads>) -> FileKeys {
+        self.keys_of_build(mutated, &[], stock)
+    }
+
+    fn fast_key_with_setup_file(&self, setup_file: &str) -> Result<Digest, Refusal> {
+        self.keys_of_build("src/**", &[setup_file], None)
+            .remove(&TestFileId(0))
+            .unwrap()
+    }
+
+    fn keys_of_build(
+        &self,
+        mutated: &str,
+        fast_setup_files: &[&str],
+        stock: Option<&StockLoads>,
+    ) -> FileKeys {
         let root = ProjectRoot::open(self.directory.path()).unwrap();
-        let sources = find_source_files(&root, &[Glob::new(mutated).unwrap()], None).unwrap();
+        let setup_files = fast_setup_files.iter().map(|name| self.path(name));
+        let sources = find_source_files(&root, &[Glob::new(mutated).unwrap()], None)
+            .unwrap()
+            .with_setup_files(setup_files.collect())
+            .unwrap();
         let build = build_project(&root, &sources, &self.build.path().join("build")).unwrap();
         let settings = self.build.path().join("settings.json");
         fs::write(&settings, "{}").unwrap();
@@ -242,6 +261,36 @@ fn the_key_of_a_stock_file_holds_the_modules_of_its_setup_file() {
     assert_ne!(with_other_setup, first);
     project.write("test/below.ts", "export const below = 2;");
     assert_ne!(key(), with_other_setup);
+}
+
+#[test]
+fn the_key_of_a_fast_file_holds_the_modules_of_its_setup_file() {
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        (SETUP, "import './below';"),
+        ("test/below.ts", "export const below = 1;"),
+    ]);
+    let key = || project.fast_key_with_setup_file(SETUP).unwrap();
+    let first = key();
+    assert_eq!(key(), first);
+    project.write(SETUP, "import './below'; globalThis.a = 1;");
+    let with_other_setup = key();
+    assert_ne!(with_other_setup, first);
+    project.write("test/below.ts", "export const below = 2;");
+    assert_ne!(key(), with_other_setup);
+}
+
+#[test]
+fn a_fast_file_whose_setup_file_can_read_other_data_has_no_key() {
+    for setup in ["import fs from 'node:fs'; fs;", "import './reads';"] {
+        let project = Files::new(&[
+            (SPEC, "import './mutated';"),
+            (SETUP, setup),
+            ("test/reads.ts", "import 'node:fs';"),
+        ]);
+        let expected = Err(Refusal::BuiltinReachesOutside("fs".into()));
+        assert_eq!(project.fast_key_with_setup_file(SETUP), expected, "{setup}");
+    }
 }
 
 #[test]

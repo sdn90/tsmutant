@@ -10,6 +10,8 @@ pub struct Manifest {
     pub root: PathBuf,
     pub modules: Vec<ModuleRecord>,
     pub test_files: Vec<TestFileRecord>,
+    #[serde(default)]
+    pub setup_files: Vec<ModuleId>,
     pub mutants: Vec<MutantRecord>,
     #[serde(default)]
     pub modules_using_switch_name: Vec<ModuleId>,

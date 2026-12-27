@@ -66,8 +66,8 @@ pub fn mutants_in_imports(manifest: &Manifest) -> MutantsInImports {
         .map(|module| (&module.id, module))
         .collect();
     let ranges_below = |test_file: &ModuleId| -> Vec<MutantRange> {
-        let mut seen = BTreeSet::from([test_file]);
-        let mut pending = vec![test_file];
+        let mut pending: Vec<_> = manifest.setup_files.iter().chain([test_file]).collect();
+        let mut seen: BTreeSet<_> = pending.iter().copied().collect();
         let mut ranges = vec![];
         while let Some(module) = pending.pop().and_then(|id| modules.get(id)) {
             ranges.extend(module.mutants);

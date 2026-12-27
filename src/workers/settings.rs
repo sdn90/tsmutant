@@ -13,8 +13,10 @@ use crate::workers::files::HarnessFiles;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SettingsFile {
-    test_files: Vec<PathBuf>,
+pub struct SuiteFiles {
+    pub test_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub setup_files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub struct CoverageGlobs {
 #[serde(rename_all = "camelCase")]
 pub struct FastSettings {
     pub test_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub setup_files: Vec<PathBuf>,
     pub project_refusal: Option<String>,
     pub file_refusals: BTreeMap<PathBuf, String>,
     #[serde(default)]
@@ -109,8 +113,8 @@ pub fn resolve_stock_settings(
     })
 }
 
-pub fn read_test_files(settings: &Path) -> Result<Vec<PathBuf>, WorkerError> {
-    read::<SettingsFile>(settings).map(|settings| settings.test_files)
+pub fn read_suite_files(settings: &Path) -> Result<SuiteFiles, WorkerError> {
+    read(settings)
 }
 
 fn run_resolver(

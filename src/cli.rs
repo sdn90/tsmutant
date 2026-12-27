@@ -31,7 +31,7 @@ use crate::report::score::{GateFailure, Percent, ScoreGate};
 use crate::report::survivors::SurvivorReport;
 use crate::run::{EvidenceMode, LoadMutants, MutateTarget, RunError, RunRequest, run_project};
 use crate::workers::run_loop::LoopChoice;
-use crate::workers::settings::read_test_files;
+use crate::workers::settings::{SuiteFiles, read_suite_files};
 
 #[cfg(test)]
 mod tests;
@@ -201,7 +201,14 @@ impl BuildArguments {
             std::path::absolute(&self.out).map_err(|error| BuildError::file(&self.out, error))?;
         let (root, mut files) = self.selection.find(Some(&out))?;
         if let Some(settings) = &self.settings {
-            files = files.with_test_files(read_test_files(settings).map_err(RunError::from)?)?;
+            let SuiteFiles {
+                test_files,
+                mut setup_files,
+            } = read_suite_files(settings).map_err(RunError::from)?;
+            setup_files.retain(|file| root.owns(file));
+            files = files
+                .with_test_files(test_files)?
+                .with_setup_files(setup_files)?;
         }
         Ok(BuildRequest { root, files, out })
     }
