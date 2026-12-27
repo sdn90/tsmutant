@@ -4,6 +4,8 @@ mod baseline;
 mod cache;
 mod changes;
 mod cli;
+#[cfg_attr(not(test), expect(dead_code))]
+mod config;
 mod differential;
 mod modules;
 #[cfg_attr(not(test), expect(dead_code))]

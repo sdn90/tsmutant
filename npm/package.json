@@ -1,0 +1,32 @@
+{
+  "name": "tsmutant",
+  "version": "0.1.0",
+  "description": "Fast mutation testing for TypeScript projects that test with vitest",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sdn90/tsmutant.git",
+    "directory": "npm"
+  },
+  "type": "module",
+  "bin": {
+    "tsmutant": "bin/tsmutant.mjs"
+  },
+  "files": [
+    "bin"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test 'tests/*.test.mjs'"
+  }
+}
