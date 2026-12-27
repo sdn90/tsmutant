@@ -2,7 +2,10 @@
 
 Fast mutation testing for TypeScript and Vitest (4 & 5).
 
-Find behavior your tests don't check—in seconds, not hours. `tsmutant` mutates only the lines you changed, prints a compact list of surviving mutants for you or your coding agent to fix, and fails CI when your mutation score drops below a threshold.
+- **Fast:** 16–106× faster than StrykerJS on pure TypeScript libraries—powered by Rust ([oxc](https://oxc.rs)), persistent workers, step limits instead of timeouts, a virtual clock, and content-addressed caching.
+- **Diff-scoped:** `--diff HEAD` mutates only the lines you changed, so feedback takes seconds instead of hours.
+- **Agent-friendly:** `--format compact` prints only surviving mutants with `file:line`, code change, and covering test files—no giant JSON dumps. Re-check fixes in seconds with `--mutants <ids>`.
+- **Real Vitest setups:** Supports Vitest 4 & 5, `vi.mock`, `setupFiles`, `jsdom`/`happy-dom`, Vite plugins, and Cloudflare Workers.
 
 ## Quick start
 
@@ -13,14 +16,14 @@ tsmutant run . --diff HEAD --format compact
 # Re-check specific surviving mutants after adding tests
 tsmutant run . --mutants 12,57 --format compact
 
-# Fail CI below 80% with inline GitHub PR annotations
+# Gate a pull request with inline GitHub annotations (exits 2 if < 80%)
 tsmutant run . --diff origin/main --format github --min-score 80
 
 # Full project run (writes mutation-report.json)
 tsmutant run path/to/project
 ```
 
-Put project defaults in `tsmutant.json` or `"tsmutant"` in `package.json`. See [docs/ci-and-agents.md](docs/ci-and-agents.md) for a copy-paste GitHub Actions workflow, config schema, and `AGENTS.md` snippet.
+Put project defaults in `tsmutant.json` or `"tsmutant"` in `package.json`. See [docs/ci-and-agents.md](docs/ci-and-agents.md) for a GitHub Actions workflow, config schema, and `AGENTS.md` snippet.
 
 ## Install
 
@@ -32,7 +35,7 @@ cargo install --path .
 
 ## Benchmarks
 
-16–106× faster than StrykerJS 10.2.0 on pure TypeScript libraries, measured on macOS ([full details](benchmarks/README.md)):
+Measured on macOS against StrykerJS 10.2.0 ([full details](benchmarks/README.md)):
 
 | Project | Scope | Mutants | tsmutant | StrykerJS 10.2.0 | Speedup |
 |---|---|---:|---:|---:|---:|
