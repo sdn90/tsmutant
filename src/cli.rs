@@ -29,7 +29,7 @@ use crate::report::github::{AnnotationLevel, GithubAnnotations, path_in_reposito
 use crate::report::markdown::Markdown;
 use crate::report::score::{GateFailure, Percent, ScoreGate};
 use crate::report::survivors::SurvivorReport;
-use crate::run::{EvidenceMode, LoadMutants, RunError, RunRequest, run_project};
+use crate::run::{EvidenceMode, LoadMutants, MutateTarget, RunError, RunRequest, run_project};
 use crate::workers::run_loop::LoopChoice;
 use crate::workers::settings::read_test_files;
 
@@ -111,7 +111,7 @@ struct RunArguments {
         value_name = "GLOB",
         value_parser = parse_glob,
         help_heading = "Selection",
-        help = "Source files to mutate, relative to the project [default: src/**]"
+        help = "Source files to mutate, relative to the project [default: src/** or test imports]"
     )]
     mutate: Vec<Glob>,
     #[arg(
@@ -471,7 +471,10 @@ fn execute(command: Command) -> Result<(), CommandError> {
                 },
             )?;
             let request = RunRequest {
-                mutate: &resolved.mutate,
+                mutate: resolved
+                    .mutate
+                    .as_deref()
+                    .map_or(MutateTarget::Auto, MutateTarget::Globs),
                 run_loop: resolved.run_loop,
                 load_mutants: resolved.load_mutants,
                 evidence: resolved.evidence,
@@ -559,7 +562,7 @@ struct RunCliInputs {
 }
 
 struct ResolvedRun {
-    mutate: Vec<Glob>,
+    mutate: Option<Vec<Glob>>,
     jobs: NonZeroUsize,
     run_loop: LoopChoice,
     load_mutants: LoadMutants,
@@ -581,18 +584,20 @@ fn resolve_run_options(
     cli: RunCliInputs,
 ) -> Result<ResolvedRun, CommandError> {
     let mutate = if !cli.mutate.is_empty() {
-        cli.mutate
+        Some(cli.mutate)
     } else if let Some(patterns) = &config.mutate {
-        patterns
-            .iter()
-            .map(|pattern| {
-                parse_glob(pattern).map_err(|error| {
-                    CommandError::ConfigValue(format!("invalid mutate glob {pattern}: {error}"))
+        Some(
+            patterns
+                .iter()
+                .map(|pattern| {
+                    parse_glob(pattern).map_err(|error| {
+                        CommandError::ConfigValue(format!("invalid mutate glob {pattern}: {error}"))
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()?,
+        )
     } else {
-        vec![parse_glob(DEFAULT_MUTATE).expect("default glob is valid")]
+        None
     };
     let jobs = cli
         .jobs

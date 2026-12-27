@@ -7,10 +7,12 @@ use oxc::span::SourceType;
 
 use crate::modules::error::BuildError;
 use crate::modules::format::ModuleFormat;
+use crate::modules::graph::{ModuleContent, load_graph};
 use crate::modules::manifest::ModuleId;
 use crate::modules::project::{DEPENDENCY_DIRECTORY, ProjectRoot};
 use crate::modules::spelling::spelled_as_on_disk;
 
+const DEFAULT_AUTO_MUTATE: &str = "src/**";
 const TEST_FILES: &str = "**/*.{test,spec}.{,c,m}[jt]s{,x}";
 const SKIPPED_DIRECTORIES: [&str; 2] = [DEPENDENCY_DIRECTORY, ".git"];
 
@@ -79,6 +81,66 @@ pub fn find_source_files(
         return Err(BuildError::NothingToMutate(globs.join(", ")));
     }
     Ok(found)
+}
+
+pub fn find_auto_source_files(
+    root: &ProjectRoot,
+    test_files: Vec<PathBuf>,
+    extra_files: &[PathBuf],
+) -> Result<SourceFiles, BuildError> {
+    let default_glob = GlobBuilder::new(DEFAULT_AUTO_MUTATE)
+        .literal_separator(true)
+        .build()
+        .expect("default mutate glob is valid");
+    match find_source_files(root, &[default_glob], None) {
+        Ok(found) => {
+            let sources = found.with_test_files(test_files.clone())?;
+            if !sources.mutated.is_empty() {
+                return Ok(sources);
+            }
+        }
+        Err(BuildError::NothingToMutate(_)) => {}
+        Err(error) => return Err(error),
+    }
+
+    let test_matcher = test_file_matcher();
+    let is_test = |file: &Path| {
+        let inside = file.strip_prefix(root.path()).unwrap_or(file);
+        test_matcher.is_match(inside)
+    };
+    let mut sources = SourceFiles {
+        tests: BTreeSet::new(),
+        mutated: BTreeMap::new(),
+    }
+    .with_test_files(test_files)?;
+
+    for file in extra_files {
+        if !root.owns(file) || is_test(file) {
+            continue;
+        }
+        let Some(ModuleFormat::Script(source_type)) = ModuleFormat::of(file) else {
+            continue;
+        };
+        let id = ModuleId::from_path(file).ok_or_else(|| BuildError::PathEncoding(file.clone()))?;
+        if !sources.tests.contains(&id) {
+            sources.mutated.insert(id, source_type);
+        }
+    }
+
+    let graph = load_graph(root, &sources)?;
+    for (id, module) in &graph {
+        if sources.tests.contains(id) || is_test(id.path()) {
+            continue;
+        }
+        if let ModuleContent::Script(script) = &module.content {
+            sources.mutated.insert(id.clone(), script.source_type);
+        }
+    }
+
+    if sources.mutated.is_empty() {
+        return Err(BuildError::NothingToMutateAuto);
+    }
+    Ok(sources)
 }
 
 pub fn scripts_below(

@@ -24,7 +24,7 @@ use crate::changes::error::ChangesError;
 use crate::changes::git::changed_files;
 use crate::changes::lines::ChangedFiles;
 use crate::modules::build::{ProjectBuild, build_project};
-use crate::modules::discovery::find_source_files;
+use crate::modules::discovery::{find_auto_source_files, find_source_files};
 use crate::modules::error::BuildError;
 use crate::modules::graph::ModuleGraph;
 use crate::modules::manifest::{Manifest, ModuleId, MutantRecord};
@@ -77,8 +77,13 @@ pub enum EvidenceMode {
     Reaching,
 }
 
+pub enum MutateTarget<'r> {
+    Globs(&'r [Glob]),
+    Auto,
+}
+
 pub struct RunRequest<'r> {
-    pub mutate: &'r [Glob],
+    pub mutate: MutateTarget<'r>,
     pub run_loop: LoopChoice,
     pub load_mutants: LoadMutants,
     pub evidence: EvidenceMode,
@@ -137,8 +142,18 @@ pub fn run_project(
     let ResolvedSuite { test_files, plan } = suite;
     let build_directory = inside("build");
     let (sources, build) = timed(&mut times.build, || {
-        let sources =
-            find_source_files(project, request.mutate, None)?.with_test_files(test_files)?;
+        let sources = match request.mutate {
+            MutateTarget::Globs(globs) => {
+                find_source_files(project, globs, None)?.with_test_files(test_files)?
+            }
+            MutateTarget::Auto => {
+                let changed: Vec<PathBuf> = changes
+                    .as_ref()
+                    .map(|files| files.paths().cloned().collect())
+                    .unwrap_or_default();
+                find_auto_source_files(project, test_files, &changed)?
+            }
+        };
         let build = build_project(project, &sources, &build_directory)?;
         Ok::<_, RunError>((sources, build))
     })?;

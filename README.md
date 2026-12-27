@@ -61,7 +61,7 @@ Measured on macOS against StrykerJS 10.2.0 ([full details](https://github.com/sd
 | `--fail-on-survivors` | Exit `2` if any mutant survives or has no coverage. |
 | `--report <FILE>` | Write a Stryker-schema JSON report to `FILE` (off by default). |
 | `-j, --jobs <N>` | Worker count (default: CPU cores). |
-| `--mutate <GLOB>` | Source globs to mutate (default `src/**`, repeatable). |
+| `--mutate <GLOB>` | Source globs to mutate (default: `src/**`, or modules imported by tests). |
 | `--run-loop <MODE>` | `auto` (default), `fast` (Vitest 4), or `stock` (Vitest 4 & 5). |
 | `--load-mutants <MODE>` | `run` (default) or `ignore` (skip load/setup-observed mutants). |
 | `--evidence <MODE>` | `whole` (default) or `reaching` (reaching tests only). |

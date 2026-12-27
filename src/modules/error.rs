@@ -16,6 +16,10 @@ pub enum BuildError {
     PathEncoding(PathBuf),
     #[error("no source file matches {0}")]
     NothingToMutate(String),
+    #[error(
+        "no source files found (tried src/** and modules imported by Vitest test files). Pass --mutate <glob> or set \"mutate\" in tsmutant.json"
+    )]
+    NothingToMutateAuto,
     #[error("{} is not empty and is not an tsmutant build directory", .0.display())]
     OutputOccupied(PathBuf),
     #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]

@@ -71,6 +71,10 @@ impl ChangedFiles {
     pub fn of_file(&self, file: &Path) -> Option<&ChangedLines> {
         self.0.get(file)
     }
+
+    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.keys()
+    }
 }
 
 struct Hunk {

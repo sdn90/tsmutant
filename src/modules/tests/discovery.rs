@@ -5,7 +5,7 @@ use std::path::Path;
 use globset::{Glob, GlobBuilder};
 use tempfile::TempDir;
 
-use crate::modules::discovery::find_source_files;
+use crate::modules::discovery::{find_auto_source_files, find_source_files};
 use crate::modules::error::BuildError;
 use crate::modules::manifest::ModuleId;
 use crate::modules::project::ProjectRoot;
@@ -159,4 +159,40 @@ fn a_listed_test_file_has_its_name_on_disk_and_a_symlink_stays_a_file_of_its_own
     assert_eq!(tests, [path("src/a.check.ts"), path("src/link.check.ts")]);
     let mutated: Vec<_> = found.mutated.keys().map(ModuleId::path).collect();
     assert_eq!(mutated, [path("src/a.ts")]);
+}
+
+#[test]
+fn auto_discovery_falls_back_to_modules_imported_by_tests_when_src_is_absent() {
+    let directory = TempDir::new().unwrap();
+    let write = |name: &str, body: &str| {
+        let path = directory.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write("Gruntfile.js", "module.exports = {};\n");
+    write("js-new/math.ts", "export const add = (a: number, b: number) => a + b;\n");
+    write("js-new/new-file.ts", "export const x = 1;\n");
+    write(
+        "js-new/math.test.ts",
+        "import { add } from './math.ts';\nexport const ok = add(1, 2);\n",
+    );
+    let root = ProjectRoot::open(directory.path()).unwrap();
+    let test_file = root.path().join("js-new/math.test.ts");
+
+    let found = find_auto_source_files(&root, vec![test_file.clone()], &[]).unwrap();
+    let mutated: Vec<_> = found
+        .mutated
+        .keys()
+        .map(|id| id.path().strip_prefix(root.path()).unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(mutated, ["js-new/math.ts"]);
+
+    let extra = vec![root.path().join("js-new/new-file.ts")];
+    let with_extra = find_auto_source_files(&root, vec![test_file], &extra).unwrap();
+    let mutated: Vec<_> = with_extra
+        .mutated
+        .keys()
+        .map(|id| id.path().strip_prefix(root.path()).unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(mutated, ["js-new/math.ts", "js-new/new-file.ts"]);
 }
