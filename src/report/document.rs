@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use serde::Serialize;
@@ -10,7 +11,7 @@ use crate::baseline::run::KnownFailures;
 use crate::modules::manifest::{ModuleId, MutantRecord};
 use crate::mutants::id::MutantId;
 use crate::report::position::{Position, SourceLines};
-use crate::report::results::{MutantScope, PhaseTimes, RunResults};
+use crate::report::results::{PhaseTimes, RunResults};
 use crate::schedule::work::Detection;
 use crate::suite::file::{TestFileId, TestName};
 use crate::verdict::{Coverage, CoveringSet, IncompleteFiles, Selection, Status};
@@ -61,6 +62,8 @@ struct Config<'r> {
     test_file_loops: BTreeMap<&'r str, TestFileLoop<'r>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed_lines: Option<ChangedLines<'r>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chosen_mutants: Option<Vec<NonZeroU32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,17 +105,12 @@ struct ChangedLines<'r> {
 
 impl<'r> ChangedLines<'r> {
     fn of(results: &'r RunResults) -> Option<Self> {
-        match &results.scope {
-            MutantScope::AllMutants => None,
-            MutantScope::ChangedLines {
-                revision,
-                mutants_in_all_lines,
-            } => Some(Self {
-                since: revision,
-                tested_mutants: results.statuses.len(),
-                mutants_in_all_lines: *mutants_in_all_lines,
-            }),
-        }
+        let scope = &results.scope;
+        scope.changed_since.as_deref().map(|since| Self {
+            since,
+            tested_mutants: results.statuses.len(),
+            mutants_in_all_lines: scope.mutants_in_all_lines,
+        })
     }
 }
 
@@ -273,6 +271,11 @@ impl<'r> Report<'r> {
                 known_failing_tests,
                 test_file_loops,
                 changed_lines: ChangedLines::of(results),
+                chosen_mutants: results
+                    .scope
+                    .chosen
+                    .as_ref()
+                    .map(|chosen| chosen.iter().map(|mutant| mutant.0).collect()),
             },
             files,
             test_files: tests.files(results),

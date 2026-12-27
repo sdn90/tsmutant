@@ -87,21 +87,32 @@ impl Display for Summary<'_> {
 
 impl Summary<'_> {
     fn fmt_scope(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        let MutantScope::ChangedLines {
-            revision,
+        let MutantScope {
+            changed_since,
+            chosen,
             mutants_in_all_lines,
-        } = &self.results.scope
-        else {
-            return Ok(());
+        } = &self.results.scope;
+        let part = match (changed_since, chosen) {
+            (None, None) => return Ok(()),
+            (Some(revision), None) if self.results.statuses.is_empty() => {
+                return writeln!(out, "no mutant is in a line that differs from {revision}");
+            }
+            (Some(revision), Some(_)) if self.results.statuses.is_empty() => {
+                return writeln!(
+                    out,
+                    "no chosen mutant is in a line that differs from {revision}"
+                );
+            }
+            (Some(revision), None) => format!("those in lines that differ from {revision}"),
+            (None, Some(_)) => "those chosen by number".into(),
+            (Some(revision), Some(_)) => {
+                format!("those chosen by number, in lines that differ from {revision}")
+            }
         };
-        if self.results.statuses.is_empty() {
-            writeln!(out, "no mutant is in a line that differs from {revision}")
-        } else {
-            writeln!(
-                out,
-                "this run covers only a part of the {mutants_in_all_lines} mutants: those in lines that differ from {revision}"
-            )
-        }
+        writeln!(
+            out,
+            "this run covers only a part of the {mutants_in_all_lines} mutants: {part}"
+        )
     }
 
     fn fmt_cache(&self, out: &mut Formatter<'_>) -> fmt::Result {

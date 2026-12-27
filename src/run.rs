@@ -1,10 +1,13 @@
 pub mod settings;
 pub mod suite;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,7 +18,6 @@ use thiserror::Error;
 use crate::baseline::coverage::{
     apply_reaching_only, coverage_by_mutant, incomplete_files_by_mutant, load_observed_mutants,
 };
-use crate::verdict::{Coverage, IncompleteFiles};
 use crate::baseline::relevance::RelevanceOfStockFiles;
 use crate::baseline::routes::RoutedBaseline;
 use crate::changes::error::ChangesError;
@@ -24,16 +26,19 @@ use crate::changes::lines::ChangedFiles;
 use crate::modules::build::{ProjectBuild, build_project};
 use crate::modules::discovery::find_source_files;
 use crate::modules::error::BuildError;
-use crate::modules::manifest::{ModuleId, MutantRecord};
+use crate::modules::graph::ModuleGraph;
+use crate::modules::manifest::{Manifest, ModuleId, MutantRecord};
 use crate::modules::project::ProjectRoot;
 use crate::mutants::id::MutantId;
 use crate::report::document::Report;
 use crate::report::position::SourceLines;
 use crate::report::results::{MutantScope, PhaseTimes, RunResults};
 use crate::report::summary::{CacheUse, Summary};
+use crate::report::survivors::SurvivorReport;
 use crate::run::settings::{ResolvedSuite, RunSettings};
 use crate::run::suite::{MeasuredSuite, SuiteInputs};
 use crate::schedule::mutants::{RunTotals, run_mutants};
+use crate::verdict::{Coverage, IncompleteFiles};
 use crate::workers::error::WorkerError;
 use crate::workers::pool::WorkerPool;
 use crate::workers::run_loop::LoopChoice;
@@ -48,6 +53,8 @@ pub enum RunError {
     Worker(#[from] WorkerError),
     #[error("the instrumented source and the build do not have the same mutants")]
     DifferentMutants,
+    #[error("the project has no mutant {0}")]
+    UnknownMutant(NonZeroU32),
     #[error("cannot create a working directory: {0}")]
     WorkingDirectory(io::Error),
     #[error("cannot write the report {}: {error}", path.display())]
@@ -80,10 +87,12 @@ pub struct RunRequest<'r> {
     pub trace: Option<&'r Path>,
     pub cache: Option<&'r Path>,
     pub changed_since: Option<&'r str>,
+    pub chosen: Option<BTreeSet<MutantId>>,
 }
 
 pub struct FinishedRun {
     measured_files: usize,
+    graph: ModuleGraph,
     results: RunResults,
     times: PhaseTimes,
     totals: RunTotals,
@@ -102,6 +111,10 @@ impl FinishedRun {
             worker_starts: self.worker_starts,
         }
     }
+
+    pub fn survivors(&self) -> SurvivorReport<'_> {
+        SurvivorReport::new(&self.results, |module| &self.graph[module].text)
+    }
 }
 
 pub fn run_project(
@@ -110,7 +123,7 @@ pub fn run_project(
 ) -> Result<FinishedRun, RunError> {
     let changes = request
         .changed_since
-        .map(|revision| changed_files(project.path(), revision).map(|files| (revision, files)))
+        .map(|revision| changed_files(project.path(), revision))
         .transpose()?;
     let directory = TempDir::with_prefix("tsmutant-").map_err(RunError::WorkingDirectory)?;
     let inside = |name: &str| directory.path().join(name);
@@ -129,21 +142,14 @@ pub fn run_project(
         let build = build_project(project, &sources, &build_directory)?;
         Ok::<_, RunError>((sources, build))
     })?;
-    let mutants: BTreeSet<MutantId> = match &changes {
-        None => build
-            .manifest
-            .mutants
-            .iter()
-            .map(|mutant| MutantId(mutant.id))
-            .collect(),
-        Some((_, files)) => mutants_in_changed_lines(&build, files),
-    };
-    let scope = match changes {
-        None => MutantScope::AllMutants,
-        Some((revision, _)) => MutantScope::ChangedLines {
-            revision: revision.into(),
-            mutants_in_all_lines: build.manifest.mutants.len(),
-        },
+    let in_changed_lines = changes
+        .as_ref()
+        .map(|files| mutants_in_changed_lines(&build, files));
+    let mutants = mutants_in_scope(&build.manifest, in_changed_lines, request.chosen.as_ref())?;
+    let scope = MutantScope {
+        changed_since: request.changed_since.map(Into::into),
+        chosen: request.chosen.clone(),
+        mutants_in_all_lines: build.manifest.mutants.len(),
     };
     let outputs = [Some(request.report), request.trace];
     let suite = SuiteInputs {
@@ -221,7 +227,9 @@ pub fn run_project(
             incomplete.insert(mutant, added);
         }
     }
-    let ProjectBuild { manifest, .. } = build;
+    let ProjectBuild {
+        manifest, graph, ..
+    } = build;
     let baseline = RoutedBaseline::new(baseline, stock_files);
     let results = RunResults::new(scope, manifest, baseline, coverage, &incomplete, finished);
     write_report(&results, times, request.report).map_err(|error| RunError::Report {
@@ -230,12 +238,29 @@ pub fn run_project(
     })?;
     Ok(FinishedRun {
         measured_files,
+        graph,
         results,
         times,
         totals,
         cache,
         worker_starts: pool.starts(),
     })
+}
+
+fn mutants_in_scope(
+    manifest: &Manifest,
+    in_changed_lines: Option<BTreeSet<MutantId>>,
+    chosen: Option<&BTreeSet<MutantId>>,
+) -> Result<BTreeSet<MutantId>, RunError> {
+    let all: BTreeSet<_> = manifest.mutants.iter().map(|m| MutantId(m.id)).collect();
+    if let Some(unknown) = chosen.and_then(|chosen| chosen.difference(&all).next()) {
+        return Err(RunError::UnknownMutant(unknown.0));
+    }
+    let mut mutants = in_changed_lines.unwrap_or(all);
+    if let Some(chosen) = chosen {
+        mutants.retain(|mutant| chosen.contains(mutant));
+    }
+    Ok(mutants)
 }
 
 fn mutants_in_changed_lines(build: &ProjectBuild, changes: &ChangedFiles) -> BTreeSet<MutantId> {

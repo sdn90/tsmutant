@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::thread::{self, available_parallelism};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use globset::{Glob, GlobBuilder};
 
 use crate::differential::command::compare_reports;
@@ -17,16 +17,36 @@ use crate::modules::error::BuildError;
 use crate::modules::instrumented_source::write_instrumented_source;
 use crate::modules::numbering::list_mutants;
 use crate::modules::project::ProjectRoot;
+use crate::mutants::id::MutantId;
 use crate::oracle::error::OracleError;
 use crate::oracle::interrupt::Interrupt;
 use crate::oracle::report::OracleReport;
 use crate::oracle::request::{MutantSelection, OracleRequest};
 use crate::oracle::run::run_oracle;
+use crate::report::compact::Compact;
+use crate::report::github::{AnnotationLevel, GithubAnnotations, path_in_repository};
+use crate::report::markdown::Markdown;
+use crate::report::score::{GateFailure, ScoreGate};
+use crate::report::survivors::SurvivorReport;
 use crate::run::{EvidenceMode, LoadMutants, RunError, RunRequest, run_project};
 use crate::workers::run_loop::LoopChoice;
 use crate::workers::settings::read_test_files;
 
+#[cfg(test)]
+mod tests;
+
 const DEFAULT_CACHE: &str = "node_modules/.cache/tsmutant";
+const GATE_FAILURE_EXIT_CODE: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Summary,
+    Compact,
+    Json,
+    Markdown,
+    Github,
+}
 
 #[derive(Parser)]
 #[command(version, about = "Mutation tester for TypeScript")]
@@ -93,6 +113,22 @@ enum Command {
             help = "Test only the mutants in lines that differ from this git revision, new files included"
         )]
         diff: Option<String>,
+        #[arg(
+            long,
+            value_name = "NUMBERS",
+            value_delimiter = ',',
+            help = "Test only the mutants with these numbers. With --diff, only those of them in the changed lines"
+        )]
+        mutants: Option<Vec<NonZeroU32>>,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = OutputFormat::Summary,
+            help = "What to print. Each format except summary shows the mutants that no test detects"
+        )]
+        format: OutputFormat,
+        #[command(flatten)]
+        gate: ScoreGate,
         #[command(flatten)]
         cache: CacheArguments,
     },
@@ -319,7 +355,7 @@ pub fn run() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
-            ExitCode::FAILURE
+            error.exit_code()
         }
     }
 }
@@ -360,6 +396,9 @@ fn execute(command: Command) -> Result<(), CommandError> {
             report,
             trace,
             diff,
+            mutants,
+            format,
+            gate,
             cache,
         } => {
             let jobs = jobs
@@ -377,9 +416,32 @@ fn execute(command: Command) -> Result<(), CommandError> {
                 trace: trace.as_deref(),
                 cache: cache.as_deref(),
                 changed_since: diff.as_deref(),
+                chosen: mutants.map(|numbers| numbers.into_iter().map(MutantId).collect()),
             };
             let finished = run_project(&project, &request)?;
-            writeln!(stdout, "{}report: {}", finished.summary(), report.display())
+            let survivors = finished.survivors();
+            let passed = gate.check(&survivors.counts);
+            match format {
+                OutputFormat::Summary => {
+                    writeln!(stdout, "{}report: {}", finished.summary(), report.display())
+                }
+                OutputFormat::Compact => write!(stdout, "{}", Compact(&survivors)),
+                OutputFormat::Json => write_json(&mut stdout, &survivors),
+                OutputFormat::Markdown => write!(stdout, "{}", Markdown(&survivors)),
+                OutputFormat::Github => {
+                    let annotations = GithubAnnotations {
+                        report: &survivors,
+                        level: match passed {
+                            Ok(()) => AnnotationLevel::Warning,
+                            Err(_) => AnnotationLevel::Error,
+                        },
+                        project_in_repository: path_in_repository(project.path()),
+                    };
+                    write!(stdout, "{annotations}")
+                }
+            }
+            .map_err(CommandError::Output)?;
+            return passed.map_err(CommandError::Gate);
         }
         Command::Mutants { selection } => {
             let (_, files) = selection.find(None)?;
@@ -411,6 +473,22 @@ enum CommandError {
     Differential(#[from] DifferentialError),
     #[error("standard output: {0}")]
     Output(io::Error),
+    #[error(transparent)]
+    Gate(GateFailure),
+}
+
+impl CommandError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Gate(_) => ExitCode::from(GATE_FAILURE_EXIT_CODE),
+            _ => ExitCode::FAILURE,
+        }
+    }
+}
+
+fn write_json(out: &mut impl Write, survivors: &SurvivorReport<'_>) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, survivors)?;
+    writeln!(out)
 }
 
 fn write_oracle_report(arguments: &OracleArguments) -> Result<OracleReport, OracleError> {

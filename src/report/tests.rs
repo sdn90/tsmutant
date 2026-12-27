@@ -1,3 +1,6 @@
+mod formats;
+mod score;
+
 use crate::report::position::{Position, SourceLines};
 
 #[test]

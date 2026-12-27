@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,12 +20,10 @@ pub struct PhaseTimes {
     pub cache_write: Duration,
 }
 
-pub enum MutantScope {
-    AllMutants,
-    ChangedLines {
-        revision: String,
-        mutants_in_all_lines: usize,
-    },
+pub struct MutantScope {
+    pub changed_since: Option<String>,
+    pub chosen: Option<BTreeSet<MutantId>>,
+    pub mutants_in_all_lines: usize,
 }
 
 pub struct RunResults {
