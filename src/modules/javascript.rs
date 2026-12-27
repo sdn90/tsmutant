@@ -8,7 +8,9 @@ use oxc::diagnostics::{OxcDiagnostic, Severity};
 use oxc::semantic::{Scoping, SemanticBuilder};
 use oxc::span::SPAN;
 use oxc::transformer::{TransformOptions, Transformer};
-use oxc::transformer_plugins::ModuleRunnerTransform;
+use oxc::transformer_plugins::{
+    ModuleRunnerTransform, ReplaceGlobalDefines, ReplaceGlobalDefinesConfig,
+};
 use oxc_sourcemap::SourceMap;
 use url::Url;
 
@@ -39,6 +41,17 @@ pub fn strip_types<'a>(
         .build_with_scoping(analysed.semantic.into_scoping(), program);
     fail_on_errors(transformed.diagnostics)?;
     Ok(transformed.scoping)
+}
+
+pub fn apply_defines<'a>(
+    allocator: &'a Allocator,
+    defines: &ReplaceGlobalDefinesConfig,
+    program: &mut Program<'a>,
+    scoping: Scoping,
+) -> Scoping {
+    ReplaceGlobalDefines::new(allocator, defines.clone())
+        .build(scoping, program)
+        .scoping
 }
 
 fn fail_on_errors(

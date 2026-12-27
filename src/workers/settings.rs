@@ -39,6 +39,8 @@ pub struct FastSettings {
     pub coverage_include: Option<Vec<String>>,
     #[serde(default)]
     pub coverage_exclude: Vec<String>,
+    #[serde(default)]
+    pub replace_defines: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

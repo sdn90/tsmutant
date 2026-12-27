@@ -29,6 +29,9 @@ const nodeSettings: ProjectSettings = {
   setupFileOrder: 'list',
   passWithNoTests: false,
   env: {},
+  envDefines: {},
+  defines: {},
+  replaceDefines: [],
   runnerConfig: {
     root: '/',
     allowOnly: true,

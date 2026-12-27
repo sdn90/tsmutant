@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use oxc::diagnostics::Diagnostics;
+use oxc::transformer_plugins::ReplaceGlobalDefinesConfig;
+
 use crate::baseline::routes::StockReason;
 use crate::modules::resolve::ModuleAlias;
 use crate::workers::error::WorkerError;
@@ -22,6 +25,7 @@ pub struct ResolvedSuite {
     pub coverage: CoverageGlobs,
     pub aliases: Vec<ModuleAlias>,
     pub plan: RoutePlan,
+    pub defines: Option<ReplaceGlobalDefinesConfig>,
 }
 
 pub enum RoutePlan {
@@ -62,6 +66,7 @@ impl RunSettings {
                 coverage,
                 aliases: vec![],
                 plan,
+                defines: None,
             })
         };
         if choice == LoopChoice::Stock {
@@ -77,6 +82,17 @@ impl RunSettings {
             },
             (LoopChoice::Fast | LoopChoice::Stock, _) => RoutePlan::AllInFast,
         };
+        let defines = match (choice, parse_defines(&settings.replace_defines)) {
+            (_, Ok(defines)) => defines,
+            (LoopChoice::Auto, Err(_)) => {
+                let reason = "project setting: define".into();
+                return all_in_stock(StockReason::RefusedByFastLoop(reason));
+            }
+            (LoopChoice::Fast | LoopChoice::Stock, Err(errors)) => {
+                let messages: Vec<_> = errors.iter().map(ToString::to_string).collect();
+                return Err(WorkerError::Define(messages.join("; ")));
+            }
+        };
         Ok(ResolvedSuite {
             test_files: settings.test_files,
             fast_setup_files: settings.setup_files,
@@ -86,6 +102,7 @@ impl RunSettings {
             },
             aliases: settings.aliases,
             plan,
+            defines,
         })
     }
 
@@ -97,4 +114,12 @@ impl RunSettings {
         resolve_stock_settings(&self.harness, project, &self.stock, Some(test_files))
             .map(|settings| settings.loads)
     }
+}
+
+fn parse_defines(
+    defines: &[(String, String)],
+) -> Result<Option<ReplaceGlobalDefinesConfig>, Diagnostics> {
+    (!defines.is_empty())
+        .then(|| ReplaceGlobalDefinesConfig::new(defines))
+        .transpose()
 }

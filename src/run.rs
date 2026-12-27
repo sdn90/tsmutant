@@ -23,7 +23,11 @@ use crate::baseline::routes::RoutedBaseline;
 use crate::changes::error::ChangesError;
 use crate::changes::git::changed_files;
 use crate::changes::lines::ChangedFiles;
-use crate::modules::build::{ProjectBuild, build_project_with_aliases};
+<<<<<<< HEAD
+use crate::modules::build::{BuildOptions, ProjectBuild, build_project_with_options};
+=======
+use crate::modules::build::{ProjectBuild, build_project_with_defines};
+>>>>>>> 5f3be98 (feat(settings): support vite define and vitest defines in the fast loop)
 use crate::modules::discovery::{find_auto_source_files, find_source_files};
 use crate::modules::error::BuildError;
 use crate::modules::graph::ModuleGraph;
@@ -145,6 +149,7 @@ pub fn run_project(
         coverage,
         aliases,
         plan,
+        defines,
     } = suite;
     let build_directory = inside("build");
     let (sources, build) = timed(&mut times.build, || {
@@ -169,7 +174,11 @@ pub fn run_project(
             }
         }
         .with_setup_files(fast_setup_files)?;
-        let build = build_project_with_aliases(project, &sources, &aliases, &build_directory)?;
+        let options = BuildOptions {
+            aliases: &aliases,
+            defines: defines.as_ref(),
+        };
+        let build = build_project_with_options(project, &sources, &build_directory, &options)?;
         Ok::<_, RunError>((sources, build))
     })?;
     let in_changed_lines = changes

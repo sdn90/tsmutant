@@ -17,6 +17,8 @@ pub enum WorkerError {
         "cannot read the vitest config. tsmutant needs Node {LOWEST_NODE_VERSION} or later and vitest 4 or 5\n{0}"
     )]
     Settings(String),
+    #[error("the vitest config has a define that the fast loop cannot replace: {0}")]
+    Define(String),
     #[error("a worker did not get ready\n{0}")]
     NotReady(String),
     #[error("a worker sent a reply that is not in the protocol: {error}\n{line}")]

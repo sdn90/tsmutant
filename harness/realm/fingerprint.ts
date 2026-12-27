@@ -8,12 +8,21 @@ export interface RealmFingerprint {
   readonly resources: ReadonlyMap<string, number>;
 }
 
-const watchedObjects = [
+interface WatchedObject {
+  readonly name: string;
+  readonly object: object;
+}
+
+const watchedObjects: WatchedObject[] = [
   { name: 'globalThis', object: globalThis },
   { name: 'Object.prototype', object: Object.prototype },
   { name: 'Array.prototype', object: Array.prototype },
   { name: 'Function.prototype', object: Function.prototype },
-] as const;
+];
+
+export function watchObject(name: string, object: object): void {
+  watchedObjects.push({ name, object });
+}
 
 function propertiesOf(object: object): Properties {
   const properties = new Map<PropertyKey, PropertyDescriptor>();

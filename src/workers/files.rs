@@ -9,7 +9,7 @@ macro_rules! embedded {
     };
 }
 
-const FILES: [(&str, &str); 85] = embedded![
+const FILES: [(&str, &str); 87] = embedded![
     "build/manifest.ts",
     "harness.ts",
     "modules/commonjs.ts",
@@ -22,6 +22,7 @@ const FILES: [(&str, &str); 85] = embedded![
     "protocol.ts",
     "realm/clock-reads.ts",
     "realm/clock.ts",
+    "realm/defines.ts",
     "realm/fingerprint.ts",
     "realm/pending-work.ts",
     "realm/timers.ts",
@@ -34,6 +35,7 @@ const FILES: [(&str, &str); 85] = embedded![
     "run/spec-file.ts",
     "run/switch.ts",
     "serve.ts",
+    "settings/defines.ts",
     "settings/machine.ts",
     "settings/project-settings.ts",
     "settings/resolve.ts",

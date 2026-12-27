@@ -46,6 +46,7 @@ const importMetaEnv = new Proxy(process.env, {
 function setVitestEnvironment(settings: ProjectSettings): void {
   process.env['NODE_ENV'] ??= 'test';
   Object.assign(process.env, {
+    ...settings.envDefines,
     TEST: 'true',
     VITEST: 'true',
     VITEST_MODE: 'RUN',

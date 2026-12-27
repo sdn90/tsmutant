@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use oxc::allocator::Allocator;
+use oxc::transformer_plugins::ReplaceGlobalDefinesConfig;
 use rayon::prelude::*;
 
 use crate::modules::closure::{ImportClosure, closures_in};
@@ -10,7 +11,9 @@ use crate::modules::error::{BuildError, ModuleError, all_or_errors};
 use crate::modules::graph::{
     GraphModule, ModuleContent, ModuleGraph, Script, load_graph_with_aliases,
 };
-use crate::modules::javascript::{json_module_body, module_runner_body, strip_types};
+use crate::modules::javascript::{
+    apply_defines, json_module_body, module_runner_body, strip_types,
+};
 use crate::modules::manifest::{Manifest, ModuleId, ModuleRecord, MutantRange, TestFileRecord};
 use crate::modules::numbering::{MutatedSource, number_mutants};
 use crate::modules::output::StagedOutput;
@@ -33,26 +36,34 @@ enum ModuleBodies {
     PerBuild { baseline: String, mutant: String },
 }
 
+#[derive(Default)]
+pub struct BuildOptions<'a> {
+    pub aliases: &'a [ModuleAlias],
+    pub defines: Option<&'a ReplaceGlobalDefinesConfig>,
+}
+
 pub fn build_project(
     root: &ProjectRoot,
     files: &SourceFiles,
     directory: &Path,
 ) -> Result<ProjectBuild, BuildError> {
-    build_project_with_aliases(root, files, &[], directory)
+    build_project_with_options(root, files, directory, &BuildOptions::default())
 }
 
-pub fn build_project_with_aliases(
+pub fn build_project_with_options(
     root: &ProjectRoot,
     files: &SourceFiles,
-    aliases: &[ModuleAlias],
     directory: &Path,
+    options: &BuildOptions<'_>,
 ) -> Result<ProjectBuild, BuildError> {
     let output = StagedOutput::create(directory)?;
-    let graph = load_graph_with_aliases(root, files, aliases)?;
+    let graph = load_graph_with_aliases(root, files, options.aliases)?;
     let numbered = number_mutants(&mutated_sources(files, &graph))?;
     let bodies = graph
         .par_iter()
-        .map(|(id, module)| module_bodies(id, module, numbered.ranges.get(id).copied()))
+        .map(|(id, module)| {
+            module_bodies(id, module, numbered.ranges.get(id).copied(), options.defines)
+        })
         .collect();
     let paths = all_or_errors(bodies)?
         .into_par_iter()
@@ -129,9 +140,10 @@ fn module_bodies(
     id: &ModuleId,
     module: &GraphModule,
     mutants: Option<MutantRange>,
+    defines: Option<&ReplaceGlobalDefinesConfig>,
 ) -> Result<ModuleBodies, ModuleError> {
     match &module.content {
-        ModuleContent::Script(script) => script_bodies(id, &module.text, script, mutants),
+        ModuleContent::Script(script) => script_bodies(id, &module.text, script, mutants, defines),
         ModuleContent::Json => json_module_body(id, &module.text)
             .map(ModuleBodies::Shared)
             .map_err(|error| ModuleError::new(id, error)),
@@ -143,12 +155,17 @@ fn script_bodies(
     text: &str,
     script: &Script,
     mutants: Option<MutantRange>,
+    defines: Option<&ReplaceGlobalDefinesConfig>,
 ) -> Result<ModuleBodies, ModuleError> {
     let allocator = Allocator::default();
     let failed = |errors| ModuleError::from_diagnostics(id, text, errors);
     let original = source::parse(&allocator, text, script.source_type).map_err(failed)?;
     let body = |mut program| {
         let scoping = strip_types(&allocator, id.path(), script.unused_imports, &mut program)?;
+        let scoping = match defines {
+            Some(defines) => apply_defines(&allocator, defines, &mut program, scoping),
+            None => scoping,
+        };
         Ok(module_runner_body(&allocator, id, program, scoping))
     };
     let Some(range) = mutants else {

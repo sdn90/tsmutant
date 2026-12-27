@@ -6,6 +6,7 @@ import type { UserConfig } from 'vite';
 
 import { environmentRefusal } from '../vitest/environment.ts';
 import { vitestDirectory } from '../vitest/location.ts';
+import { ProjectDefine, settingsOfDefines } from './defines.ts';
 import type { ProjectSettings } from './project-settings.ts';
 import { findTestFiles } from './test-files.ts';
 
@@ -50,6 +51,7 @@ function projectSetupFiles(root: string, listed: readonly string[]): readonly st
 
 function unsupportedSettings(
   config: VitestConfig,
+  unsupportedDefines: readonly string[],
   version: string,
   setupFiles: readonly string[] | undefined,
 ): string[] {
@@ -59,7 +61,7 @@ function unsupportedSettings(
     ['globalSetup', isEmpty(config.globalSetup)],
     ['runner', config.runner === undefined],
     ['retry', !config.retry],
-    ['defines', isEmpty(config.defines)],
+    ...unsupportedDefines.map((setting) => [setting, false] as const),
     ['snapshotSerializers', isEmpty(config.snapshotSerializers)],
     ['snapshotEnvironment', config.snapshotEnvironment === undefined],
     ['resolveSnapshotPath', Reflect.get(config, 'resolveSnapshotPath') === undefined],
@@ -149,6 +151,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     pathToFileURL(resolve(directory, 'dist/node.js')).href
   );
   let ownPipeline: readonly string[] = [];
+  let ownDefine = new ProjectDefine();
   const resolved = await vitestNode.resolveConfig(
     { root, watch: false },
     {
@@ -159,6 +162,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
           config: {
             order: 'pre',
             async handler(projectConfig) {
+              ownDefine = new ProjectDefine(projectConfig.define);
               ownPipeline = await settingsOfVitePipeline(projectConfig);
             },
           },
@@ -169,7 +173,14 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
   const config = resolved.vitestConfig ?? (Reflect.get(resolved, 'test') as VitestConfig);
   const testFiles = await findTestFiles(directory, config);
   const setupFiles = projectSetupFiles(root, config.setupFiles);
-  const unsupported = unsupportedSettings(config, vitestNode.version, setupFiles);
+  const { define = {} } = resolved.viteConfig ?? resolved;
+  const defines = settingsOfDefines(ownDefine, config.defines ?? {}, define);
+  const unsupported = unsupportedSettings(
+    config,
+    defines.unsupported,
+    vitestNode.version,
+    setupFiles,
+  );
   return {
     testFiles,
     projectRefusal: unsupported[0] ?? ownPipeline[0] ?? null,
@@ -192,6 +203,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     env: Object.fromEntries(
       Object.entries(config.env ?? {}).map(([name, value]) => [name, String(value)]),
     ),
+    ...defines.settings,
     runnerConfig: {
       root: config.root,
       name: config.name,

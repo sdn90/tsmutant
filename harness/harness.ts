@@ -20,6 +20,7 @@ import {
   stopTimer,
 } from './realm/clock.ts';
 import { installVirtualClockReads, noteClockReads } from './realm/clock-reads.ts';
+import { installDefines } from './realm/defines.ts';
 import { RealmGuard, settleLazyGlobals } from './realm/fingerprint.ts';
 import { trackPendingWork } from './realm/pending-work.ts';
 import { installVirtualTimers, trackImmediates } from './realm/timers.ts';
@@ -50,6 +51,7 @@ async function openSurroundings(root: string, settings: ProjectSettings): Promis
   const session = new SpecSession();
   const specApi = createSpecApi(vitest, session);
   if (settings.globals) specApi.registerGlobals();
+  installDefines(settings);
   const immediates = trackImmediates();
   settleLazyGlobals();
   const realm = new RealmGuard();
