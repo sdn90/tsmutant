@@ -21,9 +21,9 @@ type ModuleBody = (
   exportAll: (source: ModuleExports) => void,
   meta: ImportMeta & { readonly env: object },
   mutantSwitch: MutantSwitch,
+  dirname: string,
+  filename: string,
 ) => Promise<void>;
-
-type ModuleFactory = (dirname: string, filename: string) => ModuleBody;
 
 const bodyParameters = [
   '__vite_ssr_exports__',
@@ -32,6 +32,8 @@ const bodyParameters = [
   '__vite_ssr_exportAll__',
   '__vite_ssr_import_meta__',
   '__tsmutant',
+  '__dirname',
+  '__filename',
 ].join(', ');
 
 type CompiledDependency =
@@ -92,19 +94,16 @@ export class ModuleGraph {
 
   #compile(entry: ModuleEntry): CompiledModule {
     const body = readFileSync(entry.buildFiles[this.#build], 'utf8');
-    const filename = entry.id;
-    const directory = dirname(entry.id);
-    const factory = runInThisContext(
-      `(function (__dirname, __filename) { return async function (${bodyParameters}) { "use strict"; ${body}\n}; })`,
-      { filename },
-    ) as ModuleFactory;
     return {
       id: entry.id,
-      run: factory(directory, filename),
+      run: runInThisContext(
+        `"use strict"; (async function (${bodyParameters}) {{ ${body}\n}})`,
+        { filename: entry.id },
+      ) as ModuleBody,
       meta: {
-        url: pathToFileURL(filename).href,
-        filename,
-        dirname: directory,
+        url: pathToFileURL(entry.id).href,
+        filename: entry.id,
+        dirname: dirname(entry.id),
       },
       dependencies: new Map(
         entry.dependencies.map((dependency) => [

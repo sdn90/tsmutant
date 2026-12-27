@@ -95,6 +95,8 @@ export class ModuleInstances {
       (source) => exportAll(instance.exports, source),
       { ...module.meta, env: this.#surroundings.environment },
       this.#surroundings.mutantSwitch,
+      module.meta.dirname,
+      module.meta.filename,
     );
     instance.isEvaluated = true;
   }
