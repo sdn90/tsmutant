@@ -69,3 +69,13 @@ fn a_local_require_does_not_hide_the_global_one_of_another_scope() {
         (vec!["global".into()], false)
     );
 }
+
+#[test]
+fn unbound_require_resolve_marks_name_that_reaches_outside() {
+    let unbound = references("export const p = require.resolve('vitest/package.json');");
+    assert_eq!(unbound.name_that_reaches_outside, Some("require.resolve"));
+
+    let shadowed =
+        references("const require = { resolve: (x: string) => x }; require.resolve('x');");
+    assert_eq!(shadowed.name_that_reaches_outside, None);
+}

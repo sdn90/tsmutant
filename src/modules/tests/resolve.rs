@@ -87,13 +87,48 @@ fn an_alias_matches_whole_segments_and_the_dependency_keeps_the_specifier_of_the
 }
 
 #[test]
-fn an_alias_that_ends_with_a_slash_matches_each_specifier_below_it() {
+fn an_alias_that_ends_with_a_slash_matches_prefix_only_when_replacement_ends_with_a_slash() {
     let project = AliasedProject::with(&[
         ("a.spec.ts", "import '@/foo';"),
         ("src/foo.ts", "export {};"),
     ]);
     assert_eq!(
         project.dependencies("a.spec.ts", &[("@/", "src/")]),
+        [project.dependency("@/foo", "src/foo.ts")]
+    );
+
+    let mismatched = AliasedProject::with(&[
+        ("a.spec.ts", "import '@/oo';"),
+        ("src/foo.ts", "export {};"),
+    ]);
+    let deps = mismatched.dependencies("a.spec.ts", &[("@/", "src/f")]);
+    assert!(matches!(
+        deps.as_slice(),
+        [Dependency {
+            specifier,
+            target: DependencyTarget::Unsupported(_),
+        }] if specifier == "@/oo"
+    ));
+}
+
+#[test]
+fn a_root_relative_alias_resolves_against_the_project_root() {
+    let project = AliasedProject::with(&[
+        ("a.spec.ts", "import '@/foo';"),
+        ("src/foo.ts", "export {};"),
+    ]);
+    let importer = project.module("a.spec.ts");
+    let files = SourceFiles {
+        tests: [importer.clone()].into(),
+        ..SourceFiles::default()
+    };
+    let aliases = [ModuleAlias {
+        find: "@".into(),
+        replacement: "/src".into(),
+    }];
+    let graph = load_graph_with_aliases(&project.root, &files, &aliases).unwrap();
+    assert_eq!(
+        graph[&importer].dependencies(),
         [project.dependency("@/foo", "src/foo.ts")]
     );
 }

@@ -117,6 +117,16 @@ impl<'a> VisitJs<'a> for ReferenceVisitor<'_> {
                 _ => self.found.has_computed_import = true,
             }
         }
+        if call.callee.as_member_expression().is_some_and(|member| {
+            member
+                .static_property_name()
+                .is_some_and(|name| name == "resolve")
+                && self.is_commonjs_require(member.object())
+        }) {
+            self.found
+                .name_that_reaches_outside
+                .get_or_insert("require.resolve");
+        }
         walk_js::walk_call_expression(self, call);
     }
 

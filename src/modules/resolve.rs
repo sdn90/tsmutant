@@ -22,7 +22,9 @@ pub struct ModuleAlias {
 impl ModuleAlias {
     fn rewrite(&self, specifier: &str) -> Option<String> {
         let rest = specifier.strip_prefix(&self.find)?;
-        let is_match = self.find.ends_with('/') || rest.is_empty() || rest.starts_with('/');
+        let is_match = (self.find.ends_with('/') && self.replacement.ends_with('/'))
+            || rest.is_empty()
+            || rest.starts_with('/');
         is_match.then(|| format!("{}{rest}", self.replacement))
     }
 }
@@ -48,7 +50,7 @@ impl<'p> ModuleResolver<'p> {
             root,
             files,
             aliases,
-            resolver: Resolver::new(vitest_resolve_options()),
+            resolver: Resolver::new(vitest_resolve_options(root)),
         }
     }
 
@@ -115,9 +117,10 @@ impl<'p> ModuleResolver<'p> {
     }
 }
 
-fn vitest_resolve_options() -> ResolveOptions {
+fn vitest_resolve_options(root: &ProjectRoot) -> ResolveOptions {
     let strings = |texts: &[&str]| texts.iter().map(|&text| text.into()).collect::<Vec<_>>();
     ResolveOptions {
+        roots: vec![root.path().to_owned()],
         tsconfig: Some(TsconfigDiscovery::Auto),
         extensions: strings(&[".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"]),
         extension_alias: vec![

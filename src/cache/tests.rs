@@ -174,6 +174,10 @@ fn a_test_file_that_can_read_other_data_has_no_key() {
             "expect(1).toMatchFileSnapshot('a');",
             name("toMatchFileSnapshot"),
         ),
+        (
+            "require.resolve('vitest/package.json');",
+            name("require.resolve"),
+        ),
     ] {
         assert_eq!(refusal(spec), expected, "{spec}");
     }
