@@ -2,7 +2,7 @@
 
 A mutation run on a diff answers one question: do the tests check the code that changed? A mutant that survives in a changed line shows a behavior that no test checks.
 
-The `npx tsmutant` commands need a published release. Before the first release, build the binary with `cargo install --path .` and set `TSMUTANT_BINARY` to its path. The project needs vitest 4 and Node 22.18 or newer.
+The `npx tsmutant` commands need a published release. Before the first release, build the binary with `cargo install --path .` and set `TSMUTANT_BINARY` to its path. The project needs Vitest 4 or Vitest 5 and Node 22.18 or newer.
 
 ## Check a pull request with GitHub Actions
 

@@ -31,13 +31,15 @@ Read these numbers with their limits in mind. They come from 2 projects on a sin
 
 ## Install
 
-You need a Rust toolchain (1.99.1 or newer) and Node 22.18 or newer on your `PATH`. The project you want to test must have vitest 4 in `node_modules`.
+You need a Rust toolchain (1.99.1 or newer) and Node 22.18 or newer on your `PATH`. The project you want to test must have Vitest 4 or Vitest 5 in `node_modules`.
 
 Install from a local checkout:
 
 ```sh
 cargo install --path .
 ```
+
+Prebuilt macOS and Linux binaries plus a thin `npx tsmutant` wrapper are configured in [npm/](npm/) and [.github/workflows/release.yml](.github/workflows/release.yml) for tagged releases.
 
 ## Quick start
 
@@ -47,7 +49,22 @@ Run tsmutant against a TypeScript project:
 tsmutant run path/to/project
 ```
 
-tsmutant prints a summary when the run finishes and writes a JSON report to `mutation-report.json` in the [mutation-testing-report-schema](https://github.com/stryker-mutator/mutation-testing-elements/tree/master/packages/report-schema) format.
+Common workflows:
+
+```sh
+# AI agent inner loop: test uncommitted changes with compact survivor output
+tsmutant run . --diff HEAD --format compact
+
+# Re-check specific surviving mutants after adding tests
+tsmutant run . --mutants 12,57 --format compact
+
+# CI pull request gate with GitHub Actions inline annotations (exits 2 below threshold)
+tsmutant run . --diff origin/main --format github --min-score 80
+```
+
+Project defaults can live in `tsmutant.json` or the `"tsmutant"` field of `package.json`. See [docs/ci-and-agents.md](docs/ci-and-agents.md) for a copy-paste GitHub Actions workflow, `tsmutant.json` schema, and an `AGENTS.md` snippet.
+
+tsmutant writes a full JSON report to `mutation-report.json` in the [mutation-testing-report-schema](https://github.com/stryker-mutator/mutation-testing-elements/tree/master/packages/report-schema) format alongside stdout.
 
 ## Usage
 
@@ -57,8 +74,10 @@ tsmutant prints a summary when the run finishes and writes a JSON report to `mut
 |---|---|
 | `--mutate <GLOB>` | Source files to mutate. Defaults to `src/**`. Can be repeated. |
 | `--jobs <N>` | Number of worker slots (lanes) doing processor work. Defaults to the number of cores. Both run loops share the lanes, and each lane runs one test file at a time. |
-| `--run-loop <auto\|fast\|stock>` | Selects which run loop runs each test file. `fast` uses tsmutant's own runner. `stock` uses the project's vitest, which is slower and supports most features `fast` does not. `auto` (the default) uses `fast` for each file it supports and `stock` for the others. |
-| `--diff <REVISION>` | Test only mutants in lines that differ from the given git revision. |
+| `--run-loop <auto\|fast\|stock>` | Selects which run loop runs each test file. `fast` uses tsmutant's own runner (Vitest 4). `stock` uses the project's Vitest (Vitest 4 and 5), which supports most features `fast` does not. `auto` (the default) uses `fast` for each file it supports and `stock` for the others. |
+| `--load-mutants <run\|ignore>` | `run` (default) tests mutants observed during module load and setup. `ignore` skips them for faster runs at the cost of skipping load-time mutations. |
+| `--evidence <whole\|reaching>` | `whole` (default) runs the full test file after covering tests pass to preserve strict oracle parity. `reaching` runs only tests that reached the mutant. |
+| `--diff <REVISION>` | Test only mutants in lines that differ from the given git revision, new files included. |
 | `--mutants <NUMBERS>` | Test only the mutants with these comma-separated IDs (intersects with `--diff` if both are set). |
 | `--format <summary\|compact\|json\|markdown\|github>` | Output format on stdout. Defaults to `summary`. Use `compact` or `json` for AI agents, `github` or `markdown` for CI. |
 | `--min-score <PERCENT>` | Exit with code 2 if the mutation score is below this percentage (`0` to `100`). |
@@ -97,7 +116,7 @@ Some vitest features automatically send test files to the stock run loop, where 
 
 Projects using the Cloudflare Workers pool (`@cloudflare/vitest-plugin`) run in stock vitest. Each run starts a fresh `workerd` instance, which takes about 0.2 s, so local KV, D1, and Durable Object state does not leak into the next mutant. Do not use remote bindings, because their data stays after a run. Test files that load project code in an auxiliary Worker are not supported.
 
-tsmutant has no option to skip static mutants (mutants in top-level code evaluated during import or setup). If a setup file loads a module, any top-level mutant in that module runs against every test file. Mutants are not type-checked either, so a mutant that does not compile is still executed as generated.
+Inert literal properties in top-level objects are tracked with observation carriers so mutants never read by a test file do not trigger runs. Top-level mutants that are actually observed during module load or setup still run by default; pass `--load-mutants ignore` to opt out. Mutants are not type-checked, so a mutant that does not compile is still executed as generated.
 
 Non-deterministic tests can affect results. When a test fails in the baseline run with no mutant, tsmutant drops the verdict (`Ignored`) for every mutant that only its file can check, while a flaky test that fails 2 times in a row with a mutant active produces a false `Killed`. A test that fails only when the processor is busy, or that listens on a fixed port while 2 workers run it at the same time, can also cause a false `Killed`, so tsmutant runs such a failure a second time and counts it only if it repeats. Tests with random input can move a mutant between `Survived` and `NoCoverage` from run to run, and a test that reads its own source text with `fn.toString()` sees the instrumented code.
 
@@ -122,12 +141,12 @@ In the fast run loop only:
 In the stock run loop only:
 
 5. The most probable test file runs first. tsmutant ranks the test files that reach a mutant by file name and by their share of reach in the source file. On a sample of 455 killed mutants, this order needed 628 test-file runs compared to 5,741 before ranking.
+6. Observation carriers and POSIX `fork()` snapshots reduce redundant work. Unobserved literal mutants are pruned before running, and eligible test files load Vitest, `jsdom`, and setup once before forking isolated child processes per mutant.
 
 ### What StrykerJS does that tsmutant does not
 
-- Supports test runners other than vitest: Jest, Mocha, Jasmine, Karma, and others.
-- Supports vitest browser mode and a `globalSetup` file that reaches a mutant.
-- Provides an option to skip static mutants (`ignoreStatic`) and an incremental mode.
+- Supports test runners other than Vitest: Jest, Mocha, Jasmine, Karma, and others.
+- Supports Vitest browser mode and a `globalSetup` file that reaches a mutant.
 - Provides a type check for each mutant, an HTML report, a dashboard, and many configuration settings.
 - Has years of use on many projects.
 
