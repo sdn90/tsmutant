@@ -19,6 +19,7 @@ const mutantsPerModule = 10;
 
 const nodeSettings: ProjectSettings = {
   environment: 'node',
+  globals: false,
   unsupported: [],
   testTimeout: 5000,
   hookTimeout: 10_000,

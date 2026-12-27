@@ -19,6 +19,8 @@ interface StockSettings {
   readonly imports: readonly TestFileImports[];
   readonly setupFiles: readonly string[];
   readonly hasGlobalSetup: boolean;
+  readonly coverageInclude: readonly string[] | null;
+  readonly coverageExclude: readonly string[];
 }
 
 async function readSettings(
@@ -39,7 +41,14 @@ async function readSettings(
   const hasGlobalSetup = vitest.projects.some(
     ({ config }) => [config.globalSetup ?? []].flat().length > 0,
   );
-  return { testFiles, imports, setupFiles: [...new Set(setupFiles)], hasGlobalSetup };
+  return {
+    testFiles,
+    imports,
+    setupFiles: [...new Set(setupFiles)],
+    hasGlobalSetup,
+    coverageInclude: vitest.config.coverage.include ?? null,
+    coverageExclude: vitest.config.coverage.exclude ?? [],
+  };
 }
 
 const [project, output, testFileList] = process.argv.slice(2);

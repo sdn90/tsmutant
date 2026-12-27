@@ -139,7 +139,11 @@ pub fn run_project(
         let suite = settings.resolve(project.path(), request.run_loop)?;
         Ok::<_, RunError>((settings, suite))
     })?;
-    let ResolvedSuite { test_files, plan } = suite;
+    let ResolvedSuite {
+        test_files,
+        coverage,
+        plan,
+    } = suite;
     let build_directory = inside("build");
     let (sources, build) = timed(&mut times.build, || {
         let sources = match request.mutate {
@@ -151,7 +155,13 @@ pub fn run_project(
                     .as_ref()
                     .map(|files| files.paths().cloned().collect())
                     .unwrap_or_default();
-                find_auto_source_files(project, test_files, &changed)?
+                find_auto_source_files(
+                    project,
+                    test_files,
+                    coverage.include.as_deref(),
+                    &coverage.exclude,
+                    &changed,
+                )?
             }
         };
         let build = build_project(project, &sources, &build_directory)?;

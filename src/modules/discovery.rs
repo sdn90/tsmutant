@@ -14,7 +14,16 @@ use crate::modules::spelling::spelled_as_on_disk;
 
 const DEFAULT_AUTO_MUTATE: &str = "src/**";
 const TEST_FILES: &str = "**/*.{test,spec}.{,c,m}[jt]s{,x}";
+const CONFIG_FILES: &str = "**/*.config.{,c,m}[jt]s";
 const SKIPPED_DIRECTORIES: [&str; 2] = [DEPENDENCY_DIRECTORY, ".git"];
+const TEST_HELPER_DIRECTORIES: [&str; 6] = [
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "fixtures",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SourceFiles {
@@ -86,8 +95,38 @@ pub fn find_source_files(
 pub fn find_auto_source_files(
     root: &ProjectRoot,
     test_files: Vec<PathBuf>,
+    coverage_include: Option<&[String]>,
+    coverage_exclude: &[String],
     extra_files: &[PathBuf],
 ) -> Result<SourceFiles, BuildError> {
+    if let Some(patterns) = coverage_include {
+        let include: Vec<Glob> = patterns
+            .iter()
+            .filter_map(|pattern| parse_vitest_glob(pattern))
+            .collect();
+        if !include.is_empty() {
+            match find_source_files(root, &include, None) {
+                Ok(found) => {
+                    let exclude: Vec<Glob> = coverage_exclude
+                        .iter()
+                        .filter_map(|pattern| parse_vitest_glob(pattern))
+                        .collect();
+                    let exclude_set = glob_set(&exclude);
+                    let mut sources = found.with_test_files(test_files.clone())?;
+                    sources.mutated.retain(|id, _| {
+                        let inside = id.path().strip_prefix(root.path()).unwrap_or(id.path());
+                        !exclude_set.is_match(inside)
+                    });
+                    if !sources.mutated.is_empty() {
+                        return Ok(sources);
+                    }
+                }
+                Err(BuildError::NothingToMutate(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     let default_glob = GlobBuilder::new(DEFAULT_AUTO_MUTATE)
         .literal_separator(true)
         .build()
@@ -104,9 +143,17 @@ pub fn find_auto_source_files(
     }
 
     let test_matcher = test_file_matcher();
-    let is_test = |file: &Path| {
+    let config_matcher = config_file_matcher();
+    let is_excluded_helper = |file: &Path| {
         let inside = file.strip_prefix(root.path()).unwrap_or(file);
         test_matcher.is_match(inside)
+            || config_matcher.is_match(inside)
+            || inside.components().any(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|name| TEST_HELPER_DIRECTORIES.contains(&name))
+            })
     };
     let mut sources = SourceFiles {
         tests: BTreeSet::new(),
@@ -115,13 +162,14 @@ pub fn find_auto_source_files(
     .with_test_files(test_files)?;
 
     for file in extra_files {
-        if !root.owns(file) || is_test(file) {
+        if !root.owns(file) || is_excluded_helper(file) {
             continue;
         }
         let Some(ModuleFormat::Script(source_type)) = ModuleFormat::of(file) else {
             continue;
         };
-        let id = ModuleId::from_path(file).ok_or_else(|| BuildError::PathEncoding(file.clone()))?;
+        let id =
+            ModuleId::from_path(file).ok_or_else(|| BuildError::PathEncoding(file.clone()))?;
         if !sources.tests.contains(&id) {
             sources.mutated.insert(id, source_type);
         }
@@ -129,7 +177,7 @@ pub fn find_auto_source_files(
 
     let graph = load_graph(root, &sources)?;
     for (id, module) in &graph {
-        if sources.tests.contains(id) || is_test(id.path()) {
+        if sources.tests.contains(id) || is_excluded_helper(id.path()) {
             continue;
         }
         if let ModuleContent::Script(script) = &module.content {
@@ -141,6 +189,42 @@ pub fn find_auto_source_files(
         return Err(BuildError::NothingToMutateAuto);
     }
     Ok(sources)
+}
+
+fn config_file_matcher() -> GlobMatcher {
+    GlobBuilder::new(CONFIG_FILES)
+        .literal_separator(true)
+        .empty_alternates(true)
+        .build()
+        .expect("the config file pattern is valid")
+        .compile_matcher()
+}
+
+fn parse_vitest_glob(pattern: &str) -> Option<Glob> {
+    let trimmed = pattern.strip_prefix("./").unwrap_or(pattern);
+    let mut converted = String::with_capacity(trimmed.len());
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'?'
+            && bytes.get(index + 1) == Some(&b'(')
+            && let Some(end) = trimmed[index + 2..].find(')')
+        {
+            converted.push_str("{,");
+            converted.push_str(&trimmed[index + 2..index + 2 + end].replace('|', ","));
+            converted.push('}');
+            index += 3 + end;
+            continue;
+        }
+        let ch = trimmed[index..].chars().next()?;
+        converted.push(ch);
+        index += ch.len_utf8();
+    }
+    GlobBuilder::new(&converted)
+        .literal_separator(true)
+        .empty_alternates(true)
+        .build()
+        .ok()
 }
 
 pub fn scripts_below(

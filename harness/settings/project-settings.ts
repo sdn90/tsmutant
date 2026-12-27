@@ -3,6 +3,7 @@ import type { JsonObject } from '../parse.ts';
 
 export interface ProjectSettings {
   readonly environment: string;
+  readonly globals: boolean;
   readonly unsupported: readonly string[];
   readonly testTimeout: number;
   readonly hookTimeout: number;
@@ -17,6 +18,7 @@ export function parseProjectSettings(source: string): ProjectSettings {
   const settings = object(json(source, 'settings'), 'settings');
   return {
     environment: text(settings['environment'], 'settings.environment'),
+    globals: flag(settings['globals'] ?? false, 'settings.globals'),
     unsupported: list(text)(settings['unsupported'], 'settings.unsupported'),
     testTimeout: count(settings['testTimeout'], 'settings.testTimeout'),
     hookTimeout: count(settings['hookTimeout'], 'settings.hookTimeout'),

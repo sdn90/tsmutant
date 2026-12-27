@@ -49,6 +49,7 @@ async function openSurroundings(root: string, settings: ProjectSettings): Promis
   noteClockReads(clock, vitest.index.vi);
   const session = new SpecSession();
   const specApi = createSpecApi(vitest, session);
+  if (settings.globals) specApi.registerGlobals();
   const immediates = trackImmediates();
   settleLazyGlobals();
   const realm = new RealmGuard();

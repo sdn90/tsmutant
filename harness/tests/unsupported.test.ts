@@ -100,14 +100,14 @@ test('the test files follow the include and exclude lists of the vitest config',
 test('a project setting that the harness cannot honour marks each file', async (context) => {
   const root = projectWithConfig(
     context,
-    `{ setupFiles: ['./setup.ts'], globals: true, testTimeout: 123 }`,
+    `{ setupFiles: ['./setup.ts'], retry: 2, testTimeout: 123 }`,
   );
 
   const { unsupported, testTimeout, environment } = await resolveProjectSettings(root);
   deepEqual(
     { unsupported, testTimeout, environment },
     {
-      unsupported: ['project setting: setupFiles', 'project setting: globals'],
+      unsupported: ['project setting: setupFiles', 'project setting: retry'],
       testTimeout: 123,
       environment: 'node',
     },
@@ -140,9 +140,13 @@ test('the settings name what sends the project or one file to stock vitest', asy
   const alias = `{ resolve: { alias: { '@': '/src' } } }`;
   deepEqual(await refusalWith(alias), onlyInAuto('resolve.alias'));
   deepEqual(await refusalWith(`{ test: { alias: { a: '/a' } } }`), onlyInAuto('test.alias'));
+  deepEqual(await refusalWith(`{ test: { retry: 1 } }`), {
+    projectRefusal: 'project setting: retry',
+    unsupported: ['project setting: retry'],
+  });
   deepEqual(await refusalWith(`{ test: { globals: true } }`), {
-    projectRefusal: 'project setting: globals',
-    unsupported: ['project setting: globals'],
+    projectRefusal: null,
+    unsupported: [],
   });
 
   writeFileSync(join(root, 'page.test.ts'), '// @vitest-environment jsdom');
@@ -174,6 +178,24 @@ test('a snapshot that does not match fails, and no snapshot file is written', as
     ['passed', 'failed', 'failed', 'failed'],
   );
   deepEqual(existsSync(join(root, '__snapshots__')), false);
+});
+
+test('globals: true exposes vitest APIs on globalThis in the fast loop', async (context) => {
+  const { client } = await startFixture(
+    context,
+    {
+      'globals.spec.ts': {
+        baseline: `describe('math', () => { it('adds', () => { expect(1 + 2).toBe(3); }); });`,
+      },
+    },
+    { globals: true },
+  );
+  const reply = await client.baseline(0);
+  deepEqual(reply.process, { kind: 'clean' });
+  deepEqual(
+    reply.outcome.kind === 'completed' && reply.outcome.tests.map((result) => result.outcome),
+    ['passed'],
+  );
 });
 
 test('the settings resolver ends when the config of the project leaves a timer open', (context) => {

@@ -8,6 +8,7 @@ type TestHandler = (context: TestContext) => unknown;
 export interface SpecApi {
   readonly harnessModule: (specifier: string) => object | undefined;
   readonly handlerOf: (test: Test) => TestHandler | undefined;
+  readonly registerGlobals: () => void;
 }
 
 const unsupportedMockCalls = [
@@ -34,6 +35,26 @@ const unsupportedExports = [
 ];
 const unsupportedTestBuilders = ['extend', 'override', 'scoped', 'aroundEach', 'aroundAll'];
 const processWideExpectChanges = ['addEqualityTesters', 'addSnapshotSerializer'];
+const unsupportedGlobalHooks = ['aroundAll', 'aroundEach'] as const;
+const globalApiNames = [
+  'suite',
+  'test',
+  'describe',
+  'it',
+  'chai',
+  'expect',
+  'assert',
+  'expectTypeOf',
+  'assertType',
+  'vitest',
+  'vi',
+  'beforeAll',
+  'afterAll',
+  'beforeEach',
+  'afterEach',
+  'onTestFinished',
+  'onTestFailed',
+] as const;
 const replacedByHarness = /^(vitest\/|@vitest\/runner(\/|$))/;
 
 export function createSpecApi(vitest: ProjectVitest, session: SpecSession): SpecApi {
@@ -140,5 +161,21 @@ export function createSpecApi(vitest: ProjectVitest, session: SpecSession): Spec
       return undefined;
     },
     handlerOf: (collected) => handlers.get(collected),
+    registerGlobals() {
+      for (const name of globalApiNames) {
+        Object.defineProperty(globalThis, name, {
+          configurable: true,
+          writable: true,
+          value: vitestModule[name],
+        });
+      }
+      for (const name of unsupportedGlobalHooks) {
+        Object.defineProperty(globalThis, name, {
+          configurable: true,
+          writable: true,
+          value: () => session.unsupported(`vitest export ${name}`),
+        });
+      }
+    },
   };
 }

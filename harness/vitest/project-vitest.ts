@@ -77,6 +77,7 @@ export async function loadProjectVitest(
   const { sequence, snapshotOptions, ...runnerConfig } = settings.runnerConfig;
   const config = {
     ...runnerConfig,
+    globals: settings.globals,
     testTimeout: settings.testTimeout,
     hookTimeout: settings.hookTimeout,
     maxConcurrency: settings.maxConcurrency,

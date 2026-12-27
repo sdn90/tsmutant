@@ -16,12 +16,22 @@ struct SettingsFile {
     test_files: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverageGlobs {
+    pub include: Option<Vec<String>>,
+    pub exclude: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FastSettings {
     pub test_files: Vec<PathBuf>,
     pub project_refusal: Option<String>,
     pub file_refusals: BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    pub coverage_include: Option<Vec<String>>,
+    #[serde(default)]
+    pub coverage_exclude: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -35,6 +45,7 @@ pub enum LoadedModules {
 pub struct StockSettings {
     pub test_files: Vec<PathBuf>,
     pub loads: StockLoads,
+    pub coverage: CoverageGlobs,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +62,10 @@ struct StockSettingsFile {
     imports: Vec<LoadedModules>,
     setup_files: Vec<PathBuf>,
     has_global_setup: bool,
+    #[serde(default)]
+    coverage_include: Option<Vec<String>>,
+    #[serde(default)]
+    coverage_exclude: Vec<String>,
 }
 
 pub fn resolve_settings(
@@ -74,6 +89,8 @@ pub fn resolve_stock_settings(
         imports,
         setup_files,
         has_global_setup,
+        coverage_include,
+        coverage_exclude,
     } = read(output)?;
     Ok(StockSettings {
         loads: StockLoads {
@@ -82,6 +99,10 @@ pub fn resolve_stock_settings(
             by_test_file: test_files.iter().cloned().zip(imports).collect(),
         },
         test_files,
+        coverage: CoverageGlobs {
+            include: coverage_include,
+            exclude: coverage_exclude,
+        },
     })
 }
 

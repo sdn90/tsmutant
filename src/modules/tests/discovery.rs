@@ -162,7 +162,7 @@ fn a_listed_test_file_has_its_name_on_disk_and_a_symlink_stays_a_file_of_its_own
 }
 
 #[test]
-fn auto_discovery_falls_back_to_modules_imported_by_tests_when_src_is_absent() {
+fn auto_discovery_uses_coverage_include_then_src_then_test_imports_without_helpers() {
     let directory = TempDir::new().unwrap();
     let write = |name: &str, body: &str| {
         let path = directory.path().join(name);
@@ -170,29 +170,42 @@ fn auto_discovery_falls_back_to_modules_imported_by_tests_when_src_is_absent() {
         fs::write(path, body).unwrap();
     };
     write("Gruntfile.js", "module.exports = {};\n");
+    write("vitest.config.ts", "export default {};\n");
+    write("tests/helper.mjs", "export const render = () => 1;\n");
     write("js-new/math.ts", "export const add = (a: number, b: number) => a + b;\n");
     write("js-new/new-file.ts", "export const x = 1;\n");
     write(
         "js-new/math.test.ts",
-        "import { add } from './math.ts';\nexport const ok = add(1, 2);\n",
+        "import { add } from './math.ts';\nimport { render } from '../tests/helper.mjs';\nexport const ok = add(render(), 2);\n",
     );
     let root = ProjectRoot::open(directory.path()).unwrap();
     let test_file = root.path().join("js-new/math.test.ts");
+    let relative = |found: &crate::modules::discovery::SourceFiles| -> Vec<String> {
+        found
+            .mutated
+            .keys()
+            .map(|id| {
+                id.path()
+                    .strip_prefix(root.path())
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
 
-    let found = find_auto_source_files(&root, vec![test_file.clone()], &[]).unwrap();
-    let mutated: Vec<_> = found
-        .mutated
-        .keys()
-        .map(|id| id.path().strip_prefix(root.path()).unwrap().to_str().unwrap())
-        .collect();
-    assert_eq!(mutated, ["js-new/math.ts"]);
+    let from_imports = find_auto_source_files(&root, vec![test_file.clone()], None, &[], &[]).unwrap();
+    assert_eq!(relative(&from_imports), ["js-new/math.ts"]);
 
     let extra = vec![root.path().join("js-new/new-file.ts")];
-    let with_extra = find_auto_source_files(&root, vec![test_file], &extra).unwrap();
-    let mutated: Vec<_> = with_extra
-        .mutated
-        .keys()
-        .map(|id| id.path().strip_prefix(root.path()).unwrap().to_str().unwrap())
-        .collect();
-    assert_eq!(mutated, ["js-new/math.ts", "js-new/new-file.ts"]);
+    let with_extra =
+        find_auto_source_files(&root, vec![test_file.clone()], None, &[], &extra).unwrap();
+    assert_eq!(relative(&with_extra), ["js-new/math.ts", "js-new/new-file.ts"]);
+
+    let include = vec!["js-new/**/*.ts".into()];
+    let exclude = vec!["js-new/new-file.ts".into()];
+    let from_coverage =
+        find_auto_source_files(&root, vec![test_file], Some(&include), &exclude, &[]).unwrap();
+    assert_eq!(relative(&from_coverage), ["js-new/math.ts"]);
 }

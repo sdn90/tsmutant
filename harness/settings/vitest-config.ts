@@ -18,6 +18,8 @@ export interface ResolvedProject extends ProjectSettings {
   readonly testFiles: readonly string[];
   readonly projectRefusal: string | null;
   readonly fileRefusals: Readonly<Record<string, string>>;
+  readonly coverageInclude: readonly string[] | null;
+  readonly coverageExclude: readonly string[];
 }
 
 const isEmpty = (value: unknown): boolean =>
@@ -28,7 +30,6 @@ function unsupportedSettings(config: VitestConfig, version: string): string[] {
     [`vitest ${version}`, Number.parseInt(version, 10) === supportedMajorVersion],
     ['setupFiles', isEmpty(config.setupFiles)],
     ['globalSetup', isEmpty(config.globalSetup)],
-    ['globals', !config.globals],
     ['runner', config.runner === undefined],
     ['retry', !config.retry],
     ['defines', isEmpty(config.defines)],
@@ -117,7 +118,10 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     testFiles,
     projectRefusal: unsupported[0] ?? ownPipeline[0] ?? null,
     fileRefusals: refusalsOfFiles(testFiles, config.environment),
+    coverageInclude: config.coverage.include ?? null,
+    coverageExclude: config.coverage.exclude ?? [],
     environment: config.environment,
+    globals: config.globals,
     unsupported,
     testTimeout: config.testTimeout,
     hookTimeout: config.hookTimeout,

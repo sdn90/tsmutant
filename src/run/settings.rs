@@ -6,7 +6,7 @@ use crate::workers::error::WorkerError;
 use crate::workers::files::HarnessFiles;
 use crate::workers::run_loop::LoopChoice;
 use crate::workers::settings::{
-    StockLoads, StockSettings, resolve_settings, resolve_stock_settings,
+    CoverageGlobs, StockLoads, StockSettings, resolve_settings, resolve_stock_settings,
 };
 
 pub struct RunSettings {
@@ -17,6 +17,7 @@ pub struct RunSettings {
 
 pub struct ResolvedSuite {
     pub test_files: Vec<PathBuf>,
+    pub coverage: CoverageGlobs,
     pub plan: RoutePlan,
 }
 
@@ -46,10 +47,17 @@ impl RunSettings {
         choice: LoopChoice,
     ) -> Result<ResolvedSuite, WorkerError> {
         let all_in_stock = |reason| {
-            let StockSettings { test_files, loads } =
-                resolve_stock_settings(&self.harness, project, &self.stock, None)?;
+            let StockSettings {
+                test_files,
+                loads,
+                coverage,
+            } = resolve_stock_settings(&self.harness, project, &self.stock, None)?;
             let plan = RoutePlan::AllInStock { loads, reason };
-            Ok(ResolvedSuite { test_files, plan })
+            Ok(ResolvedSuite {
+                test_files,
+                coverage,
+                plan,
+            })
         };
         if choice == LoopChoice::Stock {
             return all_in_stock(StockReason::Chosen);
@@ -66,6 +74,10 @@ impl RunSettings {
         };
         Ok(ResolvedSuite {
             test_files: settings.test_files,
+            coverage: CoverageGlobs {
+                include: settings.coverage_include,
+                exclude: settings.coverage_exclude,
+            },
             plan,
         })
     }
