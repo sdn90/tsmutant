@@ -1,22 +1,19 @@
 # tsmutant
 
-Fast mutation testing for TypeScript and Vitest (4 & 5), built for AI coding agents and CI.
+Fast mutation testing for TypeScript and Vitest (4 & 5).
 
-- **Fast:** 16–106× faster than StrykerJS on pure TypeScript libraries. Uses Rust ([oxc](https://oxc.rs)), persistent workers, step limits instead of timeouts, a virtual clock, content-addressed caching, and POSIX `fork()` snapshots.
-- **Built for AI agents:** `--diff HEAD --format compact` prints only surviving mutants with `file:line`, code change, and covering test files—no giant JSON dumps. Re-verify fixes in seconds with `--mutants <ids>`.
-- **Built for CI:** `--diff origin/main --format github --min-score 80` emits inline PR annotations and exits with code `2` below your score threshold.
-- **Oracle-verified:** Default verdicts match running stock Vitest on plain mutated source (`tsmutant oracle` / `tsmutant compare`).
+Find behavior your tests don't check—in seconds, not hours. `tsmutant` mutates only the lines you changed, prints a compact list of surviving mutants for you or your coding agent to fix, and fails CI when your mutation score drops below a threshold.
 
 ## Quick start
 
 ```sh
-# AI agent inner loop: test uncommitted changes, compact survivor output
+# Test uncommitted changes (compact output for AI agents)
 tsmutant run . --diff HEAD --format compact
 
 # Re-check specific surviving mutants after adding tests
 tsmutant run . --mutants 12,57 --format compact
 
-# CI pull request gate with inline GitHub annotations (exits 2 if < 80%)
+# Fail CI below 80% with inline GitHub PR annotations
 tsmutant run . --diff origin/main --format github --min-score 80
 
 # Full project run (writes mutation-report.json)
@@ -35,7 +32,7 @@ cargo install --path .
 
 ## Benchmarks
 
-Measured on macOS against StrykerJS 10.2.0 (full methodology and caveats in [benchmarks/README.md](benchmarks/README.md)):
+16–106× faster than StrykerJS 10.2.0 on pure TypeScript libraries, measured on macOS ([full details](benchmarks/README.md)):
 
 | Project | Scope | Mutants | tsmutant | StrykerJS 10.2.0 | Speedup |
 |---|---|---:|---:|---:|---:|
@@ -44,7 +41,7 @@ Measured on macOS against StrykerJS 10.2.0 (full methodology and caveats in [ben
 | es-toolkit | All of `src` (cached) | 12,730 | 24.1 s | — | — |
 | [OpenHands](https://github.com/OpenHands/OpenHands) | 64 React files (8 workers) | 2,699 | 1,992 s | 3,195 s | **1.6×** |
 
-## Key options
+## Options
 
 | Option | Effect |
 |---|---|
@@ -56,18 +53,14 @@ Measured on macOS against StrykerJS 10.2.0 (full methodology and caveats in [ben
 | `--mutate <GLOB>` | Source globs to mutate (default `src/**`, repeatable). |
 | `--run-loop <MODE>` | `auto` (default), `fast` (Vitest 4), or `stock` (Vitest 4 & 5). |
 | `--load-mutants <MODE>` | `run` (default) or `ignore` (skip load/setup-observed mutants). |
-| `--evidence <MODE>` | `whole` (default, strict parity) or `reaching` (reaching tests only). |
+| `--evidence <MODE>` | `whole` (default) or `reaching` (reaching tests only). |
 | `--cache <DIR>` / `--no-cache` | Content-addressed cache directory (default `node_modules/.cache/tsmutant`). |
 
-## Docs & development
+## Docs
 
 - **CI, `tsmutant.json`, `npx`, and AI agents:** [docs/ci-and-agents.md](docs/ci-and-agents.md)
 - **Architecture & limits:** [docs/design.md](docs/design.md) (Vitest 4 & 5 on Node; no Jest, Vitest browser mode, or Yarn PnP)
-- **Benchmarks & oracle verification:** [benchmarks/README.md](benchmarks/README.md)
-
-```sh
-cargo test --bin tsmutant && cargo clippy --all-targets -- -D warnings
-```
+- **Benchmarks & correctness:** [benchmarks/README.md](benchmarks/README.md)
 
 ## License
 
