@@ -5,6 +5,7 @@ import type { Vitest } from 'vitest/node';
 
 import { json, list, text } from '../../parse.ts';
 import { machine } from '../../settings/machine.ts';
+import { MissingVitestError } from '../../vitest/location.ts';
 import { installedVitest } from '../installed-vitest.ts';
 import { openVitest, projectsOfTestFiles } from '../instance.ts';
 import { cacheDirectoryOutsideProject } from '../plugin/cache-directory.ts';
@@ -51,16 +52,25 @@ const listed =
     : new Set(list(text)(json(readFileSync(testFileList, 'utf8'), 'test files'), 'test files'));
 const cacheDirectory = mkdtempSync(join(dirname(resolve(output)), 'settings-'));
 const root = resolve(project);
-const installed = installedVitest(root);
-const inEachProject = [
-  cacheDirectoryOutsideProject(cacheDirectory, installed),
-  projectModulesOutsideOptimizer((id) => id.startsWith(`${root}/`) && !isInPackage(id)),
-];
-const { vitest } = await openVitest(root, [
-  ...inEachProject,
-  pluginsInTestProjects(inEachProject, installed),
-]);
-const settings = await readSettings(vitest, (testFile) => listed?.has(testFile) ?? true);
-writeFileSync(output, JSON.stringify({ ...settings, machine: machine() }));
-rmSync(cacheDirectory, { recursive: true, force: true });
-process.exit();
+try {
+  const installed = installedVitest(root);
+  const inEachProject = [
+    cacheDirectoryOutsideProject(cacheDirectory, installed),
+    projectModulesOutsideOptimizer((id) => id.startsWith(`${root}/`) && !isInPackage(id)),
+  ];
+  const { vitest } = await openVitest(root, [
+    ...inEachProject,
+    pluginsInTestProjects(inEachProject, installed),
+  ]);
+  const settings = await readSettings(vitest, (testFile) => listed?.has(testFile) ?? true);
+  writeFileSync(output, JSON.stringify({ ...settings, machine: machine() }));
+  rmSync(cacheDirectory, { recursive: true, force: true });
+  process.exit();
+} catch (error) {
+  rmSync(cacheDirectory, { recursive: true, force: true });
+  if (error instanceof MissingVitestError) {
+    process.stderr.write(`${error.message}\n`);
+    process.exit(1);
+  }
+  throw error;
+}

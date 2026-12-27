@@ -14,7 +14,7 @@ pub enum WorkerError {
     #[error("cannot open a connection for a worker: {0}")]
     Connection(io::Error),
     #[error(
-        "cannot read the vitest config. tsmutant needs Node {LOWEST_NODE_VERSION} or later and vitest 4\n{0}"
+        "cannot read the vitest config. tsmutant needs Node {LOWEST_NODE_VERSION} or later and vitest 4 or 5\n{0}"
     )]
     Settings(String),
     #[error("a worker did not get ready\n{0}")]
