@@ -11,43 +11,37 @@ Fast mutation testing for TypeScript and Vitest (4 & 5).
 
 ```sh
 # Test uncommitted changes (compact output for AI agents)
-tsmutant --diff -f compact
+npx tsmutant --diff -f compact
 
 # Re-check specific surviving mutants after adding tests
-tsmutant --mutants 12,57 -f compact
+npx tsmutant --mutants 12,57 -f compact
 
 # Gate a pull request with inline GitHub annotations (exits 2 if < 80%)
-tsmutant --diff origin/main -f github --min-score 80
+npx tsmutant --diff origin/main -f github --min-score 80
 
 # Full project run with a JSON report
-tsmutant --report mutation-report.json
+npx tsmutant --report mutation-report.json
 ```
 
-Put project defaults in `tsmutant.json` or `"tsmutant"` in `package.json`. See [docs/ci-and-agents.md](docs/ci-and-agents.md) for a GitHub Actions workflow, config schema, and `AGENTS.md` snippet.
+Put project defaults in `tsmutant.json` or `"tsmutant"` in `package.json`. See [docs/ci-and-agents.md](https://github.com/sdn90/tsmutant/blob/main/docs/ci-and-agents.md) for a GitHub Actions workflow, config schema, and `AGENTS.md` snippet.
 
 ## Install
 
 Requires Node 22.18+ and Vitest 4 or 5 in the target project. Prebuilt binaries are published for macOS and Linux (`arm64` / `x64`):
 
 ```sh
-npx tsmutant --diff -f compact
-```
-
-Or install as a dev dependency:
-
-```sh
 npm install -D tsmutant
 ```
 
-To build from source instead (requires Rust 1.99.1+):
+Or build from source (requires Rust 1.99.1+):
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/sdn90/tsmutant
 ```
 
 ## Benchmarks
 
-Measured on macOS against StrykerJS 10.2.0 ([full details](benchmarks/README.md)):
+Measured on macOS against StrykerJS 10.2.0 ([full details](https://github.com/sdn90/tsmutant/blob/main/benchmarks/README.md)):
 
 | Project | Scope | Mutants | tsmutant | StrykerJS 10.2.0 | Speedup |
 |---|---|---:|---:|---:|---:|
@@ -75,10 +69,10 @@ Measured on macOS against StrykerJS 10.2.0 ([full details](benchmarks/README.md)
 
 ## Docs
 
-- **CI, `tsmutant.json`, `npx`, and AI agents:** [docs/ci-and-agents.md](docs/ci-and-agents.md)
-- **Architecture & limits:** [docs/design.md](docs/design.md) (Vitest 4 & 5 on Node; no Jest, Vitest browser mode, or Yarn PnP)
-- **Benchmarks & correctness:** [benchmarks/README.md](benchmarks/README.md)
+- **CI, `tsmutant.json`, `npx`, and AI agents:** [docs/ci-and-agents.md](https://github.com/sdn90/tsmutant/blob/main/docs/ci-and-agents.md)
+- **Architecture & limits:** [docs/design.md](https://github.com/sdn90/tsmutant/blob/main/docs/design.md) (Vitest 4 & 5 on Node; no Jest, Vitest browser mode, or Yarn PnP)
+- **Benchmarks & correctness:** [benchmarks/README.md](https://github.com/sdn90/tsmutant/blob/main/benchmarks/README.md)
 
 ## License
 
-MIT ([LICENSE](LICENSE)). Test fixtures carry their own licenses ([tests/fixtures/NOTICE.md](tests/fixtures/NOTICE.md)).
+MIT ([LICENSE](https://github.com/sdn90/tsmutant/blob/main/LICENSE)). Test fixtures carry their own licenses ([tests/fixtures/NOTICE.md](https://github.com/sdn90/tsmutant/blob/main/tests/fixtures/NOTICE.md)).
