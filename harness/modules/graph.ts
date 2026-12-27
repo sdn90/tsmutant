@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runInThisContext } from 'node:vm';
 
 import type { BuildKind, Dependency, Manifest, ModuleEntry } from '../build/manifest.ts';
 import type { MutantSwitch } from '../run/switch.ts';
+import type { CommonJsModule } from './commonjs.ts';
 import type { ExternalModules } from './externals.ts';
 import type { ModuleExports } from './instances.ts';
 
@@ -15,7 +17,7 @@ interface ImportMeta {
 }
 
 type ModuleBody = (
-  exports: ModuleExports,
+  moduleExports: ModuleExports,
   importStatic: (specifier: string) => object | Promise<object>,
   importDynamic: (specifier: unknown) => Promise<object>,
   exportAll: (source: ModuleExports) => void,
@@ -23,6 +25,9 @@ type ModuleBody = (
   mutantSwitch: MutantSwitch,
   dirname: string,
   filename: string,
+  module: CommonJsModule,
+  exports: unknown,
+  require: (specifier: unknown) => unknown,
 ) => Promise<void>;
 
 const bodyParameters = [
@@ -34,6 +39,9 @@ const bodyParameters = [
   '__tsmutant',
   '__dirname',
   '__filename',
+  'module',
+  'exports',
+  'require',
 ].join(', ');
 
 type CompiledDependency =
@@ -45,6 +53,7 @@ export interface CompiledModule {
   readonly id: string;
   readonly run: ModuleBody;
   readonly meta: ImportMeta;
+  readonly nativeRequire: NodeJS.Require;
   readonly dependencies: ReadonlyMap<string, CompiledDependency>;
 }
 
@@ -105,6 +114,7 @@ export class ModuleGraph {
         filename: entry.id,
         dirname: dirname(entry.id),
       },
+      nativeRequire: createRequire(entry.id),
       dependencies: new Map(
         entry.dependencies.map((dependency) => [
           dependency.specifier,

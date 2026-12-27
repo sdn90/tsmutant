@@ -72,6 +72,7 @@ export async function withCleanInstance<Result>(
   const restoreRealm = realm.startRun();
   clock.startRun(whenStuck);
   const modules = new ModuleInstances(graph, {
+    specPath,
     mutantSwitch,
     environment: vitest.importMetaEnv,
     harnessModule: specApi.harnessModule,

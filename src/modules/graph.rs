@@ -85,8 +85,8 @@ fn load_module(resolver: &ModuleResolver<'_>, id: &ModuleId) -> Result<GraphModu
             let allocator = Allocator::default();
             let references = source::parse(&allocator, &text, source_type)
                 .and_then(|mut program| {
-                    strip_types(&allocator, id.path(), unused_imports, &mut program)?;
-                    Ok(module_references(&program))
+                    let scoping = strip_types(&allocator, id.path(), unused_imports, &mut program)?;
+                    Ok(module_references(&program, &scoping))
                 })
                 .map_err(|errors| ModuleError::from_diagnostics(id, &text, errors))?;
             let dependencies = references

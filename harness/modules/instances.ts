@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
+
 import type { MutantSwitch } from '../run/switch.ts';
+import { commonJsModule, exportAll } from './commonjs.ts';
 import type { CompiledModule, ModuleGraph } from './graph.ts';
 
 export type ModuleExports = Record<PropertyKey, unknown>;
@@ -21,23 +24,15 @@ function isWaitingFor(instance: ModuleInstance, target: ModuleInstance): boolean
   return false;
 }
 
-function exportAll(exports: ModuleExports, source: ModuleExports): void {
-  for (const name in source) {
-    if (name === 'default' || name in exports) continue;
-    Object.defineProperty(exports, name, {
-      enumerable: true,
-      configurable: true,
-      get: () => source[name],
-    });
-  }
-}
-
 function emptyExports(): ModuleExports {
   const exports: ModuleExports = Object.create(null);
   return Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' });
 }
 
+const unsupportedRequireProperties = ['cache', 'extensions'];
+
 interface ModuleSurroundings {
+  readonly specPath: string;
   readonly mutantSwitch: MutantSwitch;
   readonly environment: object;
   readonly harnessModule: (specifier: string) => object | undefined;
@@ -47,6 +42,7 @@ interface ModuleSurroundings {
 export class ModuleInstances {
   readonly #graph: ModuleGraph;
   readonly #surroundings: ModuleSurroundings;
+  readonly #requiredJson = new Map<string, unknown>();
   #instances = new Map<string, ModuleInstance>();
 
   constructor(graph: ModuleGraph, surroundings: ModuleSurroundings) {
@@ -88,17 +84,74 @@ export class ModuleInstances {
   }
 
   async #evaluate(module: CompiledModule, instance: ModuleInstance): Promise<void> {
+    const commonJs = commonJsModule(instance.exports, module.id);
     await module.run(
       instance.exports,
       (specifier) => this.#import(module, specifier, instance),
       async (specifier) => this.#import(module, String(specifier), instance),
       (source) => exportAll(instance.exports, source),
-      { ...module.meta, env: this.#surroundings.environment },
+      this.#importMeta(module),
       this.#surroundings.mutantSwitch,
       module.meta.dirname,
       module.meta.filename,
+      commonJs,
+      commonJs.exports,
+      this.#requireFrom(module),
     );
     instance.isEvaluated = true;
+  }
+
+  #importMeta(module: CompiledModule): CompiledModule['meta'] & { readonly env: object } {
+    const { environment, harnessModule, specPath } = this.#surroundings;
+    const meta = { ...module.meta, env: environment };
+    if (module.id === specPath) {
+      Object.defineProperty(meta, 'vitest', {
+        enumerable: true,
+        configurable: true,
+        get: () => harnessModule('vitest'),
+      });
+    }
+    return meta;
+  }
+
+  #requireFrom(module: CompiledModule): (specifier: unknown) => unknown {
+    const require = (specifier: unknown): unknown => this.#require(module, specifier);
+    require.resolve = module.nativeRequire.resolve;
+    for (const name of unsupportedRequireProperties) {
+      Object.defineProperty(require, name, {
+        get: () => this.#surroundings.unsupported(`require.${name}`),
+      });
+    }
+    return require;
+  }
+
+  #require(module: CompiledModule, specifier: unknown): unknown {
+    const { harnessModule, unsupported } = this.#surroundings;
+    if (typeof specifier !== 'string') return unsupported('require of a non-string specifier');
+    const replacement = harnessModule(specifier);
+    if (replacement !== undefined) return replacement;
+    const dependency = module.dependencies.get(specifier);
+    if (dependency === undefined) {
+      return unsupported(`require of the computed specifier "${specifier}"`);
+    }
+    switch (dependency.kind) {
+      case 'module':
+        return dependency.module.endsWith('.json')
+          ? this.#requireJson(dependency.module)
+          : unsupported(`require of project module "${specifier}"`);
+      case 'external':
+        return module.nativeRequire(specifier);
+      case 'unsupported':
+        return unsupported(`require of "${specifier}": ${dependency.reason}`);
+    }
+  }
+
+  #requireJson(path: string): unknown {
+    if (!this.#requiredJson.has(path)) {
+      const text = readFileSync(path, 'utf8').replace(/^\u{feff}+/u, '');
+      this.#requiredJson.set(path, JSON.parse(text));
+    }
+    return this.#requiredJson.get(path);
   }
 
   #import(
