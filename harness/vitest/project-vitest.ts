@@ -1,20 +1,36 @@
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { TestContext } from '@vitest/runner';
 import type { SnapshotClient } from '@vitest/snapshot';
+import type { SnapshotEnvironment } from '@vitest/snapshot/environment';
 
+import { json, object, text } from '../parse.ts';
 import type { ProjectSettings } from '../settings/project-settings.ts';
 import { vitestDirectory } from './location.ts';
 import { readOnlySnapshots } from './snapshots.ts';
+import { taskUtilities } from './task-utilities.ts';
+import type { TaskUtilities } from './task-utilities.ts';
 import type { TestSignals } from './test-signals.ts';
 
 type VitestIndex = typeof import('vitest');
 type RunnerPackage = typeof import('@vitest/runner');
-type RunnerUtilities = typeof import('@vitest/runner/utils');
-type SnapshotEnvironmentPackage = typeof import('@vitest/snapshot/environment');
 type StockRunner = InstanceType<VitestIndex['TestRunner']>;
+
+export interface VitestRunnerApi {
+  readonly collectTests: RunnerPackage['collectTests'];
+  readonly createTaskCollector: RunnerPackage['createTaskCollector'];
+  readonly getCurrentSuite: RunnerPackage['getCurrentSuite'];
+  readonly getHooks: RunnerPackage['getHooks'];
+  readonly afterAll: VitestIndex['afterAll'];
+  readonly afterEach: VitestIndex['afterEach'];
+  readonly beforeAll: VitestIndex['beforeAll'];
+  readonly beforeEach: VitestIndex['beforeEach'];
+  readonly describe: VitestIndex['describe'];
+  readonly suite: VitestIndex['suite'];
+}
 
 export interface SpecRunner {
   readonly stock: StockRunner;
@@ -26,8 +42,8 @@ export type ImportFile = (filepath: string, source: 'collect' | 'setup') => Prom
 
 export interface ProjectVitest {
   readonly index: VitestIndex;
-  readonly runner: RunnerPackage;
-  readonly utilities: RunnerUtilities;
+  readonly runner: VitestRunnerApi;
+  readonly utilities: TaskUtilities;
   readonly importMetaEnv: object;
   readonly createRunner: (importFile: ImportFile, signals: TestSignals) => SpecRunner;
 }
@@ -61,21 +77,88 @@ function setVitestEnvironment(settings: ProjectSettings): void {
   });
 }
 
+function vitestMajorVersion(directory: string): number {
+  const path = join(directory, 'package.json');
+  const { version } = object(json(readFileSync(path, 'utf8'), path), path);
+  return Number.parseInt(text(version, `${path}.version`), 10);
+}
+
+interface LoadedEntries {
+  readonly index: VitestIndex;
+  readonly runner: VitestRunnerApi;
+  readonly snapshotEnvironment: SnapshotEnvironment;
+}
+
+async function loadVitestEntries(directory: string): Promise<LoadedEntries> {
+  const majorVersion = vitestMajorVersion(directory);
+  const requireFromVitest = createRequire(join(directory, 'package.json'));
+  const importFromVitest = (specifier: string): Promise<any> =>
+    import(pathToFileURL(requireFromVitest.resolve(specifier)).href);
+  const importDist = (file: string): Promise<any> =>
+    import(pathToFileURL(join(directory, 'dist', file)).href);
+
+  if (majorVersion === 4) {
+    const timers: { setSafeTimers(): void } = await importFromVitest('@vitest/utils/timers');
+    timers.setSafeTimers();
+    const { NodeSnapshotEnvironment }: { NodeSnapshotEnvironment: new () => SnapshotEnvironment } =
+      await importFromVitest('@vitest/snapshot/environment');
+    const index: VitestIndex = await importDist('index.js');
+    const runner: RunnerPackage = await importFromVitest('@vitest/runner');
+    return {
+      index,
+      runner: {
+        collectTests: runner.collectTests,
+        createTaskCollector: runner.createTaskCollector,
+        getCurrentSuite: runner.getCurrentSuite,
+        getHooks: runner.getHooks,
+        afterAll: index.afterAll,
+        afterEach: index.afterEach,
+        beforeAll: index.beforeAll,
+        beforeEach: index.beforeEach,
+        describe: index.describe,
+        suite: index.suite,
+      },
+      snapshotEnvironment: new NodeSnapshotEnvironment(),
+    };
+  }
+
+  const browser: {
+    readonly setSafeTimers: () => void;
+    readonly collectTests: RunnerPackage['collectTests'];
+  } = await importDist('browser.js');
+  browser.setSafeTimers();
+  const runtime: { readonly VitestSnapshotEnvironment: new () => SnapshotEnvironment } =
+    await importDist('runtime.js');
+  const index: VitestIndex = await importDist('index.js');
+  const runnerClass = index.TestRunner as unknown as Pick<
+    VitestRunnerApi,
+    'createTaskCollector' | 'getCurrentSuite'
+  > & { readonly getSuiteHooks: VitestRunnerApi['getHooks'] };
+  return {
+    index,
+    runner: {
+      collectTests: browser.collectTests,
+      createTaskCollector: runnerClass.createTaskCollector,
+      getCurrentSuite: runnerClass.getCurrentSuite,
+      getHooks: runnerClass.getSuiteHooks,
+      afterAll: index.afterAll,
+      afterEach: index.afterEach,
+      beforeAll: index.beforeAll,
+      beforeEach: index.beforeEach,
+      describe: index.describe,
+      suite: index.suite,
+    },
+    snapshotEnvironment: new runtime.VitestSnapshotEnvironment(),
+  };
+}
+
 export async function loadProjectVitest(
   root: string,
   settings: ProjectSettings,
 ): Promise<ProjectVitest> {
   const directory = vitestDirectory(root);
-  const requireFromVitest = createRequire(join(directory, 'package.json'));
-  const importFromVitest = (specifier: string): Promise<any> =>
-    import(pathToFileURL(requireFromVitest.resolve(specifier)).href);
-
   setVitestEnvironment(settings);
-  const timers: { setSafeTimers(): void } = await importFromVitest('@vitest/utils/timers');
-  timers.setSafeTimers();
-  const { NodeSnapshotEnvironment }: SnapshotEnvironmentPackage = await importFromVitest(
-    '@vitest/snapshot/environment',
-  );
+  const { index, runner, snapshotEnvironment } = await loadVitestEntries(directory);
 
   const { sequence, snapshotOptions, ...runnerConfig } = settings.runnerConfig;
   const config = {
@@ -96,9 +179,9 @@ export async function loadProjectVitest(
     snapshotOptions: {
       ...Object(snapshotOptions),
       updateSnapshot: 'none',
-      snapshotEnvironment: readOnlySnapshots(new NodeSnapshotEnvironment()),
+      snapshotEnvironment: readOnlySnapshots(snapshotEnvironment),
     },
-    experimental: { importDurations: { limit: 0 } },
+    experimental: { importDurations: { limit: 0 }, viteModuleRunner: true },
   };
   Object.defineProperty(globalThis, '__vitest_worker__', {
     configurable: true,
@@ -109,19 +192,17 @@ export async function loadProjectVitest(
       environment: { name: 'node' },
       evaluatedModules: new Map(),
       moduleExecutionInfo: new Map(),
+      durations: { environment: 0, prepare: 0, fetch: 0 },
       metaEnv: importMetaEnv,
       providedContext: {},
       onCleanup() {},
     },
   });
 
-  const index: VitestIndex = await import(pathToFileURL(join(directory, 'dist/index.js')).href);
-  const runner: RunnerPackage = await importFromVitest('@vitest/runner');
-  const utilities: RunnerUtilities = await importFromVitest('@vitest/runner/utils');
   return {
     index,
     runner,
-    utilities,
+    utilities: taskUtilities,
     importMetaEnv,
     createRunner(importFile, signals) {
       const stock = new index.TestRunner(config as never);

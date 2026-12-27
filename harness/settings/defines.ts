@@ -37,17 +37,15 @@ const isReplacedByVite = ([key, value]: readonly [string, unknown]): boolean =>
   !metaEnvironment.test(key) && !(key === nodeEnvironment && value === nodeEnvironment);
 
 export class ProjectDefine {
-  readonly #define: Define;
   readonly #keys: readonly string[];
 
   constructor(define: Define = {}) {
-    this.#define = define;
     this.#keys = Object.keys(define);
   }
 
-  variablesSetByVitest(): Readonly<Record<string, string>> {
+  variablesSetByVitest(remaining: Define): Readonly<Record<string, string>> {
     const names = this.#keys
-      .filter((key) => !(key in this.#define))
+      .filter((key) => !(key in remaining))
       .flatMap((key) => environmentVariable.exec(key)?.[1] ?? []);
     return Object.fromEntries(names.map((name) => [name, process.env[name] ?? '']));
   }
@@ -69,7 +67,7 @@ export function settingsOfDefines(
     settings: {
       defines: Object.fromEntries(kept),
       replaceDefines,
-      envDefines: project.variablesSetByVitest(),
+      envDefines: project.variablesSetByVitest(define),
     },
     unsupported: [
       ...(kept.length < defines.length ? ['defines'] : []),

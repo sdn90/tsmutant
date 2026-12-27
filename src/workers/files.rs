@@ -9,7 +9,7 @@ macro_rules! embedded {
     };
 }
 
-const FILES: [(&str, &str); 87] = embedded![
+const FILES: [(&str, &str); 88] = embedded![
     "build/manifest.ts",
     "harness.ts",
     "modules/commonjs.ts",
@@ -95,6 +95,7 @@ const FILES: [(&str, &str); 87] = embedded![
     "vitest/session.ts",
     "vitest/snapshots.ts",
     "vitest/spec-api.ts",
+    "vitest/task-utilities.ts",
     "vitest/test-signals.ts",
     "worker.ts",
 ];

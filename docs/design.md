@@ -235,7 +235,6 @@ These items are open:
 
 - **There is no option to skip static mutants.** A top-level mutant in a module that a setup file loads runs against every test file. In the OpenHands subset, 28 such mutants cause an estimated 15,000 of 30,738 runs.
 - **Each load of a test file tests one mutant.** Several mutants in one load would save time, but no sound rule for this is known.
-- **vitest 5 is not supported.** The kept worker depends on the private messages of vitest 4.
 - **Only macOS was tested.** All measurements and checks ran on one Apple M4 Pro computer.
 - **Setup files send the whole project to stock vitest,** also the test files that do not need the setup.
 - **The kept worker does not cover the Cloudflare pool.** Each run there pays for the start of `workerd`, about 0.2 s.

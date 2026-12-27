@@ -13,7 +13,7 @@ import { findTestFiles } from './test-files.ts';
 type VitestNode = typeof import('vitest/node');
 type VitestConfig = Awaited<ReturnType<VitestNode['resolveConfig']>>['vitestConfig'];
 
-const supportedMajorVersion = 4;
+const supportedMajorVersions = new Set([4, 5]);
 const configReader = 'tsmutant:config-reader';
 
 interface ModuleAlias {
@@ -56,14 +56,14 @@ function unsupportedSettings(
   setupFiles: readonly string[] | undefined,
 ): string[] {
   const requirements: readonly (readonly [string, boolean])[] = [
-    [`vitest ${version}`, Number.parseInt(version, 10) === supportedMajorVersion],
+    [`vitest ${version}`, supportedMajorVersions.has(Number.parseInt(version, 10))],
     ['setupFiles', setupFiles !== undefined],
     ['globalSetup', isEmpty(config.globalSetup)],
     ['runner', config.runner === undefined],
     ['retry', !config.retry],
     ...unsupportedDefines.map((setting) => [setting, false] as const),
     ['snapshotSerializers', isEmpty(config.snapshotSerializers)],
-    ['snapshotEnvironment', config.snapshotEnvironment === undefined],
+    ['snapshotEnvironment', isEmpty(config.snapshotEnvironment)],
     ['resolveSnapshotPath', Reflect.get(config, 'resolveSnapshotPath') === undefined],
     ['projects', isEmpty(config.projects)],
     ['includeSource', isEmpty(config.includeSource)],
@@ -171,9 +171,12 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     },
   );
   const config = resolved.vitestConfig ?? (Reflect.get(resolved, 'test') as VitestConfig);
+  const viteConfig = resolved.viteConfig ?? resolved;
   const testFiles = await findTestFiles(directory, config);
   const setupFiles = projectSetupFiles(root, config.setupFiles);
-  const { define = {} } = resolved.viteConfig ?? resolved;
+  const scriptDefines =
+    (Reflect.get(config, '_scriptDefines') as Readonly<Record<string, unknown>> | undefined) ?? {};
+  const define = { ...(viteConfig.define ?? {}), ...scriptDefines };
   const defines = settingsOfDefines(ownDefine, config.defines ?? {}, define);
   const unsupported = unsupportedSettings(
     config,
@@ -185,7 +188,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     testFiles,
     projectRefusal: unsupported[0] ?? ownPipeline[0] ?? null,
     fileRefusals: refusalsOfFiles(testFiles, config.environment),
-    aliases: aliasEntries(resolved.viteConfig?.resolve?.alias).flatMap(
+    aliases: aliasEntries(viteConfig.resolve?.alias).flatMap(
       (entry) => moduleAlias(entry) ?? [],
     ),
     coverageInclude: config.coverage.include ?? null,
