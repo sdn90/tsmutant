@@ -8,3 +8,5 @@ mutation-report.json
 .stryker-tmp/
 .DS_Store
 *.log
+npm/README.md
+npm/LICENSE

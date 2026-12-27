@@ -2,7 +2,20 @@
   "name": "tsmutant",
   "version": "0.1.0",
   "description": "Fast mutation testing for TypeScript projects that test with vitest",
+  "keywords": [
+    "mutation-testing",
+    "vitest",
+    "typescript",
+    "oxc",
+    "testing",
+    "cli"
+  ],
+  "homepage": "https://github.com/sdn90/tsmutant#readme",
+  "bugs": {
+    "url": "https://github.com/sdn90/tsmutant/issues"
+  },
   "license": "MIT",
+  "author": "Steven Nguyen",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sdn90/tsmutant.git",
@@ -26,7 +39,12 @@
   "engines": {
     "node": ">=22.18"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "test": "node --test 'tests/*.test.mjs'"
+    "test": "node --test 'tests/*.test.mjs'",
+    "prepack": "node -e \"import('node:fs').then(fs => { fs.copyFileSync('../README.md', 'README.md'); fs.copyFileSync('../LICENSE', 'LICENSE'); })\"",
+    "postpack": "node -e \"import('node:fs').then(fs => { fs.rmSync('README.md', { force: true }); fs.rmSync('LICENSE', { force: true }); })\""
   }
 }

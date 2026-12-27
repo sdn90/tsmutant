@@ -27,7 +27,19 @@ Put project defaults in `tsmutant.json` or `"tsmutant"` in `package.json`. See [
 
 ## Install
 
-Requires Rust 1.99.1+, Node 22.18+, and Vitest 4 or 5 in the target project.
+Requires Node 22.18+ and Vitest 4 or 5 in the target project. Prebuilt binaries are published for macOS and Linux (`arm64` / `x64`):
+
+```sh
+npx tsmutant --diff -f compact
+```
+
+Or install as a dev dependency:
+
+```sh
+npm install -D tsmutant
+```
+
+To build from source instead (requires Rust 1.99.1+):
 
 ```sh
 cargo install --path .
