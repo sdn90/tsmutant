@@ -93,7 +93,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     pathToFileURL(resolve(directory, 'dist/node.js')).href
   );
   let ownPipeline: readonly string[] = [];
-  const { vitestConfig: config } = await vitestNode.resolveConfig(
+  const resolved = await vitestNode.resolveConfig(
     { root, watch: false },
     {
       plugins: [
@@ -110,6 +110,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
       ],
     },
   );
+  const config = resolved.vitestConfig ?? (Reflect.get(resolved, 'test') as VitestConfig);
   const testFiles = await findTestFiles(directory, config);
   const unsupported = unsupportedSettings(config, vitestNode.version);
   return {

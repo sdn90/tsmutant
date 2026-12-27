@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use globset::{Glob, GlobBuilder};
 
+use crate::config::{ConfigError, ProjectConfig};
 use crate::differential::command::compare_reports;
 use crate::differential::error::DifferentialError;
 use crate::differential::print::Comparison;
@@ -26,7 +27,7 @@ use crate::oracle::run::run_oracle;
 use crate::report::compact::Compact;
 use crate::report::github::{AnnotationLevel, GithubAnnotations, path_in_repository};
 use crate::report::markdown::Markdown;
-use crate::report::score::{GateFailure, ScoreGate};
+use crate::report::score::{GateFailure, Percent, ScoreGate};
 use crate::report::survivors::SurvivorReport;
 use crate::run::{EvidenceMode, LoadMutants, RunError, RunRequest, run_project};
 use crate::workers::run_loop::LoopChoice;
@@ -36,6 +37,8 @@ use crate::workers::settings::read_test_files;
 mod tests;
 
 const DEFAULT_CACHE: &str = "node_modules/.cache/tsmutant";
+const DEFAULT_MUTATE: &str = "src/**";
+const DEFAULT_REPORT: &str = "mutation-report.json";
 const GATE_FAILURE_EXIT_CODE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -65,42 +68,41 @@ enum Command {
     Instrument(BuildArguments),
     #[command(about = "Test each mutant of the project and write a report")]
     Run {
-        #[command(flatten)]
-        selection: Selection,
+        #[arg(help = "Project directory")]
+        project: PathBuf,
+        #[arg(
+            long,
+            value_name = "GLOB",
+            value_parser = parse_glob,
+            help = "Source files to mutate, relative to the project. Defaults to src/**. Can repeat"
+        )]
+        mutate: Vec<Glob>,
         #[arg(
             long,
             value_name = "N",
             help = "Number of lanes that do processor work. Default: the number of cores. Up to 2 more for each one run the tests that mostly sleep"
         )]
         jobs: Option<NonZeroUsize>,
+        #[arg(long, value_enum, help = "What runs the test files")]
+        run_loop: Option<LoopChoice>,
         #[arg(
             long,
             value_enum,
-            default_value_t = LoopChoice::Auto,
-            help = "What runs the test files"
-        )]
-        run_loop: LoopChoice,
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = LoadMutants::Run,
             help = "Whether to run or ignore mutants observed during module load and setup"
         )]
-        load_mutants: LoadMutants,
+        load_mutants: Option<LoadMutants>,
         #[arg(
             long,
             value_enum,
-            default_value_t = EvidenceMode::Whole,
             help = "Whole runs the full file after covering tests pass; reaching runs only reaching tests"
         )]
-        evidence: EvidenceMode,
+        evidence: Option<EvidenceMode>,
         #[arg(
             long,
             value_name = "FILE",
-            default_value = "mutation-report.json",
-            help = "Report file, in the mutation-testing-report-schema format"
+            help = "Report file, in the mutation-testing-report-schema format. Defaults to mutation-report.json"
         )]
-        report: PathBuf,
+        report: Option<PathBuf>,
         #[arg(
             long,
             value_name = "FILE",
@@ -123,10 +125,9 @@ enum Command {
         #[arg(
             long,
             value_enum,
-            default_value_t = OutputFormat::Summary,
             help = "What to print. Each format except summary shows the mutants that no test detects"
         )]
-        format: OutputFormat,
+        format: Option<OutputFormat>,
         #[command(flatten)]
         gate: ScoreGate,
         #[command(flatten)]
@@ -196,17 +197,35 @@ struct CacheArguments {
 }
 
 impl CacheArguments {
-    fn directory(self, project: &ProjectRoot) -> Result<Option<PathBuf>, BuildError> {
-        match self {
-            Self { no_cache: true, .. } => Ok(None),
-            Self {
-                cache: Some(directory),
-                ..
-            } => std::path::absolute(&directory)
-                .map(Some)
-                .map_err(|error| BuildError::file(&directory, error)),
-            Self { cache: None, .. } => Ok(Some(project.path().join(DEFAULT_CACHE))),
+    fn directory(
+        self,
+        project: &ProjectRoot,
+        config_cache: Option<&Path>,
+        config_no_cache: Option<bool>,
+    ) -> Result<Option<PathBuf>, CommandError> {
+        if self.no_cache {
+            return Ok(None);
         }
+        if let Some(directory) = self.cache {
+            return std::path::absolute(&directory)
+                .map(Some)
+                .map_err(|error| BuildError::file(&directory, error).into());
+        }
+        if config_no_cache == Some(true) && config_cache.is_some() {
+            return Err(CommandError::ConfigValue(
+                "config sets both cache and noCache".into(),
+            ));
+        }
+        if config_no_cache == Some(true) {
+            return Ok(None);
+        }
+        if let Some(directory) = config_cache {
+            let resolved = project.path().join(directory);
+            return std::path::absolute(&resolved)
+                .map(Some)
+                .map_err(|error| BuildError::file(&resolved, error).into());
+        }
+        Ok(Some(project.path().join(DEFAULT_CACHE)))
     }
 }
 
@@ -388,7 +407,8 @@ fn execute(command: Command) -> Result<(), CommandError> {
             )
         }
         Command::Run {
-            selection,
+            project,
+            mutate,
             jobs,
             run_loop,
             load_mutants,
@@ -401,29 +421,46 @@ fn execute(command: Command) -> Result<(), CommandError> {
             gate,
             cache,
         } => {
-            let jobs = jobs
-                .or_else(|| available_parallelism().ok())
-                .unwrap_or(NonZeroUsize::MIN);
-            let project = ProjectRoot::open(&selection.project)?;
-            let cache = cache.directory(&project)?;
+            let project = ProjectRoot::open(&project)?;
+            let config = ProjectConfig::load(project.path())?;
+            let resolved = resolve_run_options(
+                &project,
+                &config,
+                RunCliInputs {
+                    mutate,
+                    jobs,
+                    run_loop,
+                    load_mutants,
+                    evidence,
+                    report,
+                    format,
+                    gate,
+                    cache,
+                },
+            )?;
             let request = RunRequest {
-                mutate: &selection.mutate,
-                run_loop,
-                load_mutants,
-                evidence,
-                jobs,
-                report: &report,
+                mutate: &resolved.mutate,
+                run_loop: resolved.run_loop,
+                load_mutants: resolved.load_mutants,
+                evidence: resolved.evidence,
+                jobs: resolved.jobs,
+                report: &resolved.report,
                 trace: trace.as_deref(),
-                cache: cache.as_deref(),
+                cache: resolved.cache.as_deref(),
                 changed_since: diff.as_deref(),
                 chosen: mutants.map(|numbers| numbers.into_iter().map(MutantId).collect()),
             };
             let finished = run_project(&project, &request)?;
             let survivors = finished.survivors();
-            let passed = gate.check(&survivors.counts);
-            match format {
+            let passed = resolved.gate.check(&survivors.counts);
+            match resolved.format {
                 OutputFormat::Summary => {
-                    writeln!(stdout, "{}report: {}", finished.summary(), report.display())
+                    writeln!(
+                        stdout,
+                        "{}report: {}",
+                        finished.summary(),
+                        resolved.report.display()
+                    )
                 }
                 OutputFormat::Compact => write!(stdout, "{}", Compact(&survivors)),
                 OutputFormat::Json => write_json(&mut stdout, &survivors),
@@ -466,6 +503,10 @@ enum CommandError {
     #[error(transparent)]
     Build(#[from] BuildError),
     #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("config: {0}")]
+    ConfigValue(String),
+    #[error(transparent)]
     Run(#[from] RunError),
     #[error(transparent)]
     Oracle(#[from] OracleError),
@@ -475,6 +516,112 @@ enum CommandError {
     Output(io::Error),
     #[error(transparent)]
     Gate(GateFailure),
+}
+
+struct RunCliInputs {
+    mutate: Vec<Glob>,
+    jobs: Option<NonZeroUsize>,
+    run_loop: Option<LoopChoice>,
+    load_mutants: Option<LoadMutants>,
+    evidence: Option<EvidenceMode>,
+    report: Option<PathBuf>,
+    format: Option<OutputFormat>,
+    gate: ScoreGate,
+    cache: CacheArguments,
+}
+
+struct ResolvedRun {
+    mutate: Vec<Glob>,
+    jobs: NonZeroUsize,
+    run_loop: LoopChoice,
+    load_mutants: LoadMutants,
+    evidence: EvidenceMode,
+    report: PathBuf,
+    format: OutputFormat,
+    gate: ScoreGate,
+    cache: Option<PathBuf>,
+}
+
+fn parse_config_enum<T: ValueEnum>(field: &str, value: &str) -> Result<T, CommandError> {
+    T::from_str(value, true)
+        .map_err(|_| CommandError::ConfigValue(format!("invalid {field}: {value}")))
+}
+
+fn resolve_run_options(
+    project: &ProjectRoot,
+    config: &ProjectConfig,
+    cli: RunCliInputs,
+) -> Result<ResolvedRun, CommandError> {
+    let mutate = if !cli.mutate.is_empty() {
+        cli.mutate
+    } else if let Some(patterns) = &config.mutate {
+        patterns
+            .iter()
+            .map(|pattern| {
+                parse_glob(pattern).map_err(|error| {
+                    CommandError::ConfigValue(format!("invalid mutate glob {pattern}: {error}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![parse_glob(DEFAULT_MUTATE).expect("default glob is valid")]
+    };
+    let jobs = cli
+        .jobs
+        .or(config.jobs)
+        .or_else(|| available_parallelism().ok())
+        .unwrap_or(NonZeroUsize::MIN);
+    let run_loop = match (cli.run_loop, config.run_loop.as_deref()) {
+        (Some(value), _) => value,
+        (None, Some(value)) => parse_config_enum("runLoop", value)?,
+        (None, None) => LoopChoice::Auto,
+    };
+    let load_mutants = match (cli.load_mutants, config.load_mutants.as_deref()) {
+        (Some(value), _) => value,
+        (None, Some(value)) => parse_config_enum("loadMutants", value)?,
+        (None, None) => LoadMutants::Run,
+    };
+    let evidence = match (cli.evidence, config.evidence.as_deref()) {
+        (Some(value), _) => value,
+        (None, Some(value)) => parse_config_enum("evidence", value)?,
+        (None, None) => EvidenceMode::Whole,
+    };
+    let format = match (cli.format, config.format.as_deref()) {
+        (Some(value), _) => value,
+        (None, Some(value)) => parse_config_enum("format", value)?,
+        (None, None) => OutputFormat::Summary,
+    };
+    let report = match (cli.report, config.report.as_deref()) {
+        (Some(path), _) => path,
+        (None, Some(path)) => project.path().join(path),
+        (None, None) => PathBuf::from(DEFAULT_REPORT),
+    };
+    let min_score = match (cli.gate.min_score, config.min_score) {
+        (Some(value), _) => Some(value),
+        (None, Some(value)) => Some(
+            Percent::new(value)
+                .map_err(|error| CommandError::ConfigValue(format!("invalid minScore: {error}")))?,
+        ),
+        (None, None) => None,
+    };
+    let gate = ScoreGate {
+        min_score,
+        fail_on_survivors: cli.gate.fail_on_survivors || config.fail_on_survivors.unwrap_or(false),
+    };
+    let cache = cli
+        .cache
+        .directory(project, config.cache.as_deref(), config.no_cache)?;
+    Ok(ResolvedRun {
+        mutate,
+        jobs,
+        run_loop,
+        load_mutants,
+        evidence,
+        report,
+        format,
+        gate,
+        cache,
+    })
 }
 
 impl CommandError {

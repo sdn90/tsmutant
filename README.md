@@ -1,6 +1,6 @@
 # tsmutant
 
-Fast mutation testing for TypeScript projects that test with vitest 4. tsmutant is 16 to 106 times as fast as StrykerJS on a library of pure functions, and 1.6 times as fast on a React web app.
+Fast mutation testing for TypeScript projects that test with Vitest 4 or Vitest 5 (stock loop). tsmutant is 16 to 106 times as fast as StrykerJS on a library of pure functions, and 1.6 times as fast on a React web app.
 
 The speed comes from how each mutant is run: worker processes that stay alive, step limits in place of timeouts, a virtual clock that skips timer waits, and a result cache. The core is Rust on [oxc](https://oxc.rs), and the tests run in Node worker processes.
 
@@ -59,6 +59,10 @@ tsmutant prints a summary when the run finishes and writes a JSON report to `mut
 | `--jobs <N>` | Number of worker slots (lanes) doing processor work. Defaults to the number of cores. Both run loops share the lanes, and each lane runs one test file at a time. |
 | `--run-loop <auto\|fast\|stock>` | Selects which run loop runs each test file. `fast` uses tsmutant's own runner. `stock` uses the project's vitest, which is slower and supports most features `fast` does not. `auto` (the default) uses `fast` for each file it supports and `stock` for the others. |
 | `--diff <REVISION>` | Test only mutants in lines that differ from the given git revision. |
+| `--mutants <NUMBERS>` | Test only the mutants with these comma-separated IDs (intersects with `--diff` if both are set). |
+| `--format <summary\|compact\|json\|markdown\|github>` | Output format on stdout. Defaults to `summary`. Use `compact` or `json` for AI agents, `github` or `markdown` for CI. |
+| `--min-score <PERCENT>` | Exit with code 2 if the mutation score is below this percentage (`0` to `100`). |
+| `--fail-on-survivors` | Exit with code 2 if any mutant survives or has no coverage. |
 | `--report <FILE>` | Path for the JSON report. Defaults to `mutation-report.json`. |
 | `--trace <FILE>` | Also write one JSON line per test-file run with its duration and result. |
 | `--cache <DIR>` | Cache directory. Defaults to `node_modules/.cache/tsmutant` in the project. |
@@ -84,7 +88,7 @@ tsmutant implements 18 mutation operators based on the default operators of Stry
 
 When tsmutant cannot run a project or a test file, it reports the reason instead of guessing a verdict.
 
-tsmutant only supports vitest 4 on Node. Jest, vitest browser mode, Yarn PnP, and any `globalSetup` file that reaches a mutant are not supported.
+tsmutant supports Vitest 4 (fast and stock loops) and Vitest 5 (stock loop) on Node. Jest, vitest browser mode, Yarn PnP, and any `globalSetup` file that reaches a mutant are not supported. See [docs/ci-and-agents.md](docs/ci-and-agents.md) for `tsmutant.json`, GitHub Actions, `npx`, and AI agent workflows.
 
 Some vitest features automatically send test files to the stock run loop, where each run takes longer. The summary explains why, and `config.testFileLoops` in the JSON report records which run loop ran each file:
 
@@ -109,7 +113,7 @@ In both run loops:
 
 1. Worker processes stay alive. StrykerJS starts a new worker thread for each mutant and test file, importing and collecting the test file again (measured at about 83 ms per mutant with 1 worker on es-toolkit). tsmutant keeps its worker processes between runs. In the fast run loop, it reloads modules inside the existing process, finishing 1,064 runs on `src/array` in 0.82 s of total worker time. In the stock run loop, it keeps the vitest worker and restores its state between runs.
 2. Step limits replace wall-clock timeouts. A baseline run counts the loop steps of each test, and a mutant run stops if it passes 10 times the baseline steps plus 20,000. No run sits waiting for a timeout of several seconds.
-3. Results are cached by content. Each cache key hashes the content of the modules, the test file, the settings, and the installed packages. A second run repeats only the runs whose key changed, plus the runs of test files whose results are not repeatable or reach outside the process, such as a file that waits on the real clock or reads the file system. Projects with a setup file get no cache key in the stock run loop, so OpenHands has no cache.
+3. Results are cached by content. Each cache key hashes the content of the modules, pure setup files, the test file, the settings, and the installed packages. A second run repeats only the runs whose key changed, plus the runs of test files (or setup files) whose results are not repeatable or reach outside the process, such as reading the file system or waiting on the real clock.
 
 In the fast run loop only:
 

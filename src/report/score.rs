@@ -109,15 +109,23 @@ impl Display for MutationScore {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Percent(f64);
 
+impl Percent {
+    pub fn new(value: f64) -> Result<Self, String> {
+        if (0.0..=100.0).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err("it is not a number from 0 to 100".into())
+        }
+    }
+}
+
 impl FromStr for Percent {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         text.parse()
-            .ok()
-            .filter(|percent| (0.0..=100.0).contains(percent))
-            .map(Self)
-            .ok_or_else(|| "it is not a number from 0 to 100".into())
+            .map_err(|_| "it is not a number from 0 to 100".into())
+            .and_then(Self::new)
     }
 }
 
