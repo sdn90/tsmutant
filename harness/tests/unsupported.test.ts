@@ -198,6 +198,29 @@ test('globals: true exposes vitest APIs on globalThis in the fast loop', async (
   );
 });
 
+test('__dirname and __filename are available and shadowable in the fast loop', async (context) => {
+  const { client } = await startFixture(context, {
+    'read.spec.ts': specModule(
+      `it('reads __dirname and __filename', () => {
+        expect(__dirname).toBe(__vite_ssr_import_meta__.dirname);
+        expect(__filename).toBe(__vite_ssr_import_meta__.filename);
+      });`,
+    ),
+    'shadow.spec.ts': specModule(
+      `const __dirname = '/custom';
+      it('allows shadowing', () => { expect(__dirname).toBe('/custom'); });`,
+    ),
+  });
+  for (const file of [0, 1]) {
+    const reply = await client.baseline(file);
+    deepEqual(reply.process, { kind: 'clean' });
+    deepEqual(
+      reply.outcome.kind === 'completed' && reply.outcome.tests.map((result) => result.outcome),
+      ['passed'],
+    );
+  }
+});
+
 test('the settings resolver ends when the config of the project leaves a timer open', (context) => {
   const root = projectWithConfig(context, '{ testTimeout: 321 }');
   const config = join(root, 'vitest.config.ts');
