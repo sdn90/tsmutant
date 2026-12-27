@@ -4,7 +4,7 @@ use globset::Glob;
 use oxc::transformer_plugins::ReplaceGlobalDefinesConfig;
 use tempfile::TempDir;
 
-use crate::modules::build::build_project_with_defines;
+use crate::modules::build::{BuildOptions, build_project_with_options};
 use crate::modules::discovery::find_source_files;
 use crate::modules::project::ProjectRoot;
 
@@ -22,7 +22,11 @@ fn build(text: &str, defines: &[(&str, &str)]) -> Built {
     let files = find_source_files(&root, &[Glob::new("**").unwrap()], None).unwrap();
     let config = (!defines.is_empty()).then(|| ReplaceGlobalDefinesConfig::new(defines).unwrap());
     let directory = output.path().join("build");
-    let manifest = build_project_with_defines(&root, &files, &directory, config.as_ref())
+    let options = BuildOptions {
+        defines: config.as_ref(),
+        ..BuildOptions::default()
+    };
+    let manifest = build_project_with_options(&root, &files, &directory, &options)
         .unwrap()
         .manifest;
     let body = |path: &str| {

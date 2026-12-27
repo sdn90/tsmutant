@@ -46,7 +46,7 @@ impl AliasedProject {
         let importer = self.module(importer);
         let files = SourceFiles {
             tests: [importer.clone()].into(),
-            mutated: [].into(),
+            ..SourceFiles::default()
         };
         let graph = load_graph_with_aliases(&self.root, &files, &self.aliases(aliases)).unwrap();
         graph[&importer].dependencies().into()
@@ -127,6 +127,7 @@ fn auto_discovery_follows_an_aliased_import() {
     let found = find_auto_source_files(
         &project.root,
         vec![test_file],
+        &[],
         None,
         &[],
         &[],

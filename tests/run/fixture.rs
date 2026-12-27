@@ -300,5 +300,5 @@ fn a_project_without_vitest_is_an_error() {
         .unwrap();
     assert!(!output.status.success());
     let errors = String::from_utf8(output.stderr).unwrap();
-    assert!(errors.contains("vitest/package.json"), "{errors}");
+    assert!(errors.contains("vitest is not installed"), "{errors}");
 }
