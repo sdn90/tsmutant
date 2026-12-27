@@ -134,12 +134,14 @@ pub struct ScoreGate {
     #[arg(
         long,
         value_name = "PERCENT",
-        help = "Exit with code 2 if the mutation score is below this number, from 0 to 100"
+        help_heading = "Output",
+        help = "Exit with code 2 if mutation score is below PERCENT (0-100)"
     )]
     pub min_score: Option<Percent>,
     #[arg(
         long,
-        help = "Exit with code 2 if a mutant survives or has no coverage"
+        help_heading = "Output",
+        help = "Exit with code 2 if any mutant survives or has no coverage"
     )]
     pub fail_on_survivors: bool,
 }

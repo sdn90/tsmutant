@@ -38,7 +38,6 @@ mod tests;
 
 const DEFAULT_CACHE: &str = "node_modules/.cache/tsmutant";
 const DEFAULT_MUTATE: &str = "src/**";
-const DEFAULT_REPORT: &str = "mutation-report.json";
 const GATE_FAILURE_EXIT_CODE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -52,96 +51,124 @@ enum OutputFormat {
 }
 
 #[derive(Parser)]
-#[command(version, about = "Mutation tester for TypeScript")]
+#[command(
+    version,
+    about = "Fast mutation testing for TypeScript and Vitest",
+    args_conflicts_with_subcommands = true
+)]
 struct Arguments {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[command(flatten)]
+    run: RunArguments,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Write all project modules, with all mutants, to a build directory")]
-    Build(BuildArguments),
-    #[command(
-        about = "Write the instrumented source of each project module, for the Vite pipeline of the project"
-    )]
-    Instrument(BuildArguments),
-    #[command(about = "Test each mutant of the project and write a report")]
-    Run {
-        #[arg(help = "Project directory")]
-        project: PathBuf,
-        #[arg(
-            long,
-            value_name = "GLOB",
-            value_parser = parse_glob,
-            help = "Source files to mutate, relative to the project. Defaults to src/**. Can repeat"
-        )]
-        mutate: Vec<Glob>,
-        #[arg(
-            long,
-            value_name = "N",
-            help = "Number of lanes that do processor work. Default: the number of cores. Up to 2 more for each one run the tests that mostly sleep"
-        )]
-        jobs: Option<NonZeroUsize>,
-        #[arg(long, value_enum, help = "What runs the test files")]
-        run_loop: Option<LoopChoice>,
-        #[arg(
-            long,
-            value_enum,
-            help = "Whether to run or ignore mutants observed during module load and setup"
-        )]
-        load_mutants: Option<LoadMutants>,
-        #[arg(
-            long,
-            value_enum,
-            help = "Whole runs the full file after covering tests pass; reaching runs only reaching tests"
-        )]
-        evidence: Option<EvidenceMode>,
-        #[arg(
-            long,
-            value_name = "FILE",
-            help = "Report file, in the mutation-testing-report-schema format. Defaults to mutation-report.json"
-        )]
-        report: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "FILE",
-            help = "Also write the time and the end of each evidence run, one JSON object on each line"
-        )]
-        trace: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "REVISION",
-            help = "Test only the mutants in lines that differ from this git revision, new files included"
-        )]
-        diff: Option<String>,
-        #[arg(
-            long,
-            value_name = "NUMBERS",
-            value_delimiter = ',',
-            help = "Test only the mutants with these numbers. With --diff, only those of them in the changed lines"
-        )]
-        mutants: Option<Vec<NonZeroU32>>,
-        #[arg(
-            long,
-            value_enum,
-            help = "What to print. Each format except summary shows the mutants that no test detects"
-        )]
-        format: Option<OutputFormat>,
-        #[command(flatten)]
-        gate: ScoreGate,
-        #[command(flatten)]
-        cache: CacheArguments,
-    },
+    #[command(about = "Run mutation tests (default command)")]
+    Run(RunArguments),
     #[command(about = "Print the mutant list as JSON")]
     Mutants {
         #[command(flatten)]
         selection: Selection,
     },
-    #[command(about = "Test each mutant as plain source text with stock vitest")]
+    #[command(hide = true, about = "Write all project modules, with all mutants, to a build directory")]
+    Build(BuildArguments),
+    #[command(
+        hide = true,
+        about = "Write the instrumented source of each project module, for the Vite pipeline of the project"
+    )]
+    Instrument(BuildArguments),
+    #[command(hide = true, about = "Test each mutant as plain source text with stock vitest")]
     Oracle(OracleArguments),
-    #[command(about = "Check the verdicts of a run against reports of the oracle")]
+    #[command(hide = true, about = "Check the verdicts of a run against reports of the oracle")]
     Compare(CompareArguments),
+}
+
+#[derive(Args)]
+struct RunArguments {
+    #[arg(help = "Project directory [default: .]")]
+    project: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "REV",
+        num_args = 0..=1,
+        default_missing_value = "HEAD",
+        help_heading = "Selection",
+        help = "Test only mutants in lines changed since REV [default: HEAD]"
+    )]
+    diff: Option<String>,
+    #[arg(
+        long,
+        value_name = "IDS",
+        value_delimiter = ',',
+        help_heading = "Selection",
+        help = "Test only mutants with these comma-separated IDs"
+    )]
+    mutants: Option<Vec<NonZeroU32>>,
+    #[arg(
+        long,
+        value_name = "GLOB",
+        value_parser = parse_glob,
+        help_heading = "Selection",
+        help = "Source files to mutate, relative to the project [default: src/**]"
+    )]
+    mutate: Vec<Glob>,
+    #[arg(
+        short,
+        long,
+        value_enum,
+        help_heading = "Output",
+        help = "Output format on stdout [default: summary]"
+    )]
+    format: Option<OutputFormat>,
+    #[command(flatten)]
+    gate: ScoreGate,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help_heading = "Output",
+        help = "Write a mutation-testing-report-schema JSON report to FILE"
+    )]
+    report: Option<PathBuf>,
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        help_heading = "Execution",
+        help = "Worker count [default: CPU cores]"
+    )]
+    jobs: Option<NonZeroUsize>,
+    #[command(flatten)]
+    cache: CacheArguments,
+    #[arg(
+        long,
+        value_enum,
+        help_heading = "Advanced",
+        help = "Test runner mode [default: auto]"
+    )]
+    run_loop: Option<LoopChoice>,
+    #[arg(
+        long,
+        value_enum,
+        help_heading = "Advanced",
+        help = "Run or ignore mutants observed during module load and setup [default: run]"
+    )]
+    load_mutants: Option<LoadMutants>,
+    #[arg(
+        long,
+        value_enum,
+        help_heading = "Advanced",
+        help = "Verify covering passes against the whole file or only reaching tests [default: whole]"
+    )]
+    evidence: Option<EvidenceMode>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help_heading = "Advanced",
+        help = "Write per-run timing and results as JSON Lines to FILE"
+    )]
+    trace: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -185,13 +212,15 @@ struct CacheArguments {
     #[arg(
         long,
         value_name = "DIR",
-        help = "Directory for results that a later run can reuse. Default: node_modules/.cache/tsmutant in the project"
+        help_heading = "Execution",
+        help = "Cache directory [default: node_modules/.cache/tsmutant]"
     )]
     cache: Option<PathBuf>,
     #[arg(
         long,
         conflicts_with = "cache",
-        help = "Run each test again, and do not keep the results"
+        help_heading = "Execution",
+        help = "Disable reading and writing the result cache"
     )]
     no_cache: bool,
 }
@@ -345,13 +374,13 @@ fn half_of_the_cores() -> NonZeroUsize {
 
 #[derive(Args)]
 struct Selection {
-    #[arg(help = "Project directory")]
+    #[arg(default_value = ".", help = "Project directory")]
     project: PathBuf,
     #[arg(
         long,
         value_name = "GLOB",
         value_parser = parse_glob,
-        default_value = "src/**",
+        default_value = DEFAULT_MUTATE,
         help = "Source files to mutate, relative to the project. Can repeat"
     )]
     mutate: Vec<Glob>,
@@ -370,7 +399,9 @@ fn parse_glob(text: &str) -> Result<Glob, globset::Error> {
 }
 
 pub fn run() -> ExitCode {
-    match execute(Arguments::parse().command) {
+    let arguments = Arguments::parse();
+    let command = arguments.command.unwrap_or(Command::Run(arguments.run));
+    match execute(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -406,7 +437,7 @@ fn execute(command: Command) -> Result<(), CommandError> {
                 out.display()
             )
         }
-        Command::Run {
+        Command::Run(RunArguments {
             project,
             mutate,
             jobs,
@@ -420,8 +451,9 @@ fn execute(command: Command) -> Result<(), CommandError> {
             format,
             gate,
             cache,
-        } => {
-            let project = ProjectRoot::open(&project)?;
+        }) => {
+            let project_path = project.unwrap_or_else(|| PathBuf::from("."));
+            let project = ProjectRoot::open(&project_path)?;
             let config = ProjectConfig::load(project.path())?;
             let resolved = resolve_run_options(
                 &project,
@@ -444,7 +476,7 @@ fn execute(command: Command) -> Result<(), CommandError> {
                 load_mutants: resolved.load_mutants,
                 evidence: resolved.evidence,
                 jobs: resolved.jobs,
-                report: &resolved.report,
+                report: resolved.report.as_deref(),
                 trace: trace.as_deref(),
                 cache: resolved.cache.as_deref(),
                 changed_since: diff.as_deref(),
@@ -454,14 +486,10 @@ fn execute(command: Command) -> Result<(), CommandError> {
             let survivors = finished.survivors();
             let passed = resolved.gate.check(&survivors.counts);
             match resolved.format {
-                OutputFormat::Summary => {
-                    writeln!(
-                        stdout,
-                        "{}report: {}",
-                        finished.summary(),
-                        resolved.report.display()
-                    )
-                }
+                OutputFormat::Summary => match &resolved.report {
+                    Some(path) => writeln!(stdout, "{}report: {}", finished.summary(), path.display()),
+                    None => write!(stdout, "{}", finished.summary()),
+                },
                 OutputFormat::Compact => write!(stdout, "{}", Compact(&survivors)),
                 OutputFormat::Json => write_json(&mut stdout, &survivors),
                 OutputFormat::Markdown => write!(stdout, "{}", Markdown(&survivors)),
@@ -536,7 +564,7 @@ struct ResolvedRun {
     run_loop: LoopChoice,
     load_mutants: LoadMutants,
     evidence: EvidenceMode,
-    report: PathBuf,
+    report: Option<PathBuf>,
     format: OutputFormat,
     gate: ScoreGate,
     cache: Option<PathBuf>,
@@ -592,9 +620,9 @@ fn resolve_run_options(
         (None, None) => OutputFormat::Summary,
     };
     let report = match (cli.report, config.report.as_deref()) {
-        (Some(path), _) => path,
-        (None, Some(path)) => project.path().join(path),
-        (None, None) => PathBuf::from(DEFAULT_REPORT),
+        (Some(path), _) => Some(path),
+        (None, Some(path)) => Some(project.path().join(path)),
+        (None, None) => None,
     };
     let min_score = match (cli.gate.min_score, config.min_score) {
         (Some(value), _) => Some(value),

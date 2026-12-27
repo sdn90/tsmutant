@@ -83,7 +83,7 @@ pub struct RunRequest<'r> {
     pub load_mutants: LoadMutants,
     pub evidence: EvidenceMode,
     pub jobs: NonZeroUsize,
-    pub report: &'r Path,
+    pub report: Option<&'r Path>,
     pub trace: Option<&'r Path>,
     pub cache: Option<&'r Path>,
     pub changed_since: Option<&'r str>,
@@ -151,7 +151,7 @@ pub fn run_project(
         chosen: request.chosen.clone(),
         mutants_in_all_lines: build.manifest.mutants.len(),
     };
-    let outputs = [Some(request.report), request.trace];
+    let outputs = [request.report, request.trace];
     let suite = SuiteInputs {
         project,
         settings: &settings,
@@ -232,10 +232,12 @@ pub fn run_project(
     } = build;
     let baseline = RoutedBaseline::new(baseline, stock_files);
     let results = RunResults::new(scope, manifest, baseline, coverage, &incomplete, finished);
-    write_report(&results, times, request.report).map_err(|error| RunError::Report {
-        path: request.report.into(),
-        error,
-    })?;
+    if let Some(path) = request.report {
+        write_report(&results, times, path).map_err(|error| RunError::Report {
+            path: path.into(),
+            error,
+        })?;
+    }
     Ok(FinishedRun {
         measured_files,
         graph,

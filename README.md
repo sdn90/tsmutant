@@ -3,24 +3,24 @@
 Fast mutation testing for TypeScript and Vitest (4 & 5).
 
 - **Fast:** 16–106× faster than StrykerJS on pure TypeScript libraries—powered by Rust ([oxc](https://oxc.rs)), persistent workers, step limits instead of timeouts, a virtual clock, and content-addressed caching.
-- **Diff-scoped:** `--diff HEAD` mutates only the lines you changed, so feedback takes seconds instead of hours.
-- **Agent-friendly:** `--format compact` prints only surviving mutants with `file:line`, code change, and covering test files—no giant JSON dumps. Re-check fixes in seconds with `--mutants <ids>`.
+- **Diff-scoped:** `--diff` mutates only the lines you changed, so feedback takes seconds instead of hours.
+- **Agent-friendly:** `-f compact` prints only surviving mutants with `file:line`, code change, and covering test files—no giant JSON dumps. Re-check fixes in seconds with `--mutants <ids>`.
 - **Real Vitest setups:** Supports Vitest 4 & 5, `vi.mock`, `setupFiles`, `jsdom`/`happy-dom`, Vite plugins, and Cloudflare Workers.
 
 ## Quick start
 
 ```sh
 # Test uncommitted changes (compact output for AI agents)
-tsmutant run . --diff HEAD --format compact
+tsmutant --diff -f compact
 
 # Re-check specific surviving mutants after adding tests
-tsmutant run . --mutants 12,57 --format compact
+tsmutant --mutants 12,57 -f compact
 
 # Gate a pull request with inline GitHub annotations (exits 2 if < 80%)
-tsmutant run . --diff origin/main --format github --min-score 80
+tsmutant --diff origin/main -f github --min-score 80
 
-# Full project run (writes mutation-report.json)
-tsmutant run path/to/project
+# Full project run with a JSON report
+tsmutant --report mutation-report.json
 ```
 
 Put project defaults in `tsmutant.json` or `"tsmutant"` in `package.json`. See [docs/ci-and-agents.md](docs/ci-and-agents.md) for a GitHub Actions workflow, config schema, and `AGENTS.md` snippet.
@@ -48,11 +48,13 @@ Measured on macOS against StrykerJS 10.2.0 ([full details](benchmarks/README.md)
 
 | Option | Effect |
 |---|---|
-| `--diff <REV>` | Mutate only lines changed since `<REV>` (new files included). |
+| `--diff [REV]` | Mutate only lines changed since `REV` (defaults to `HEAD`, new files included). |
 | `--mutants <IDS>` | Run only these comma-separated mutant IDs. |
-| `--format <FMT>` | `summary` (default), `compact`, `json`, `markdown`, or `github`. |
+| `-f, --format <FMT>` | `summary` (default), `compact`, `json`, `markdown`, or `github`. |
 | `--min-score <PCT>` | Exit `2` if mutation score is below `<PCT>` (`0`–`100`). |
 | `--fail-on-survivors` | Exit `2` if any mutant survives or has no coverage. |
+| `--report <FILE>` | Write a Stryker-schema JSON report to `FILE` (off by default). |
+| `-j, --jobs <N>` | Worker count (default: CPU cores). |
 | `--mutate <GLOB>` | Source globs to mutate (default `src/**`, repeatable). |
 | `--run-loop <MODE>` | `auto` (default), `fast` (Vitest 4), or `stock` (Vitest 4 & 5). |
 | `--load-mutants <MODE>` | `run` (default) or `ignore` (skip load/setup-observed mutants). |

@@ -35,7 +35,7 @@ jobs:
           path: node_modules/.cache/tsmutant
           key: tsmutant-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: tsmutant-${{ runner.os }}-
-      - run: npx --yes tsmutant run . --diff origin/main --format github --min-score 80
+      - run: npx --yes tsmutant --diff origin/main --format github --min-score 80
       - uses: actions/cache/save@v6
         if: always()
         with:
@@ -57,14 +57,14 @@ Keep these 3 details:
 2. Test the mutants in the lines that are not committed, new files included:
 
    ```sh
-   npx tsmutant run . --diff HEAD --format compact
+   npx tsmutant --diff --format compact
    ```
 
 3. For each surviving mutant, write a test that passes on the current code and fails on the mutant.
 4. Test only those mutants again, with the ids from step 2:
 
    ```sh
-   npx tsmutant run . --mutants 12,57 --format compact
+   npx tsmutant --mutants 12,57 --format compact
    ```
 
 5. When these mutants are killed, do step 2 again.
@@ -117,10 +117,10 @@ Copy this text to `AGENTS.md`, or to a skill file:
 
 After you change code in `src/` and its tests pass, check the tests with tsmutant:
 
-1. Run `npx tsmutant run . --diff HEAD --format compact`.
+1. Run `npx tsmutant --diff --format compact`.
 2. Read each surviving mutant. It is a change to the code that no test detects.
 3. Write a test for the behavior that the mutant breaks. The test must pass on the current code.
-4. Run `npx tsmutant run . --mutants <ids> --format compact` with the ids of the survivors.
+4. Run `npx tsmutant --mutants <ids> --format compact` with the ids of the survivors.
 5. Repeat until no mutant survives, or until each survivor is equivalent.
 
 Rules:

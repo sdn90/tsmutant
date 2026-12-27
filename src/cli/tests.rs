@@ -6,7 +6,7 @@ use clap::Parser;
 use tempfile::TempDir;
 
 use crate::cli::{
-    Arguments, CacheArguments, Command, CommandError, OutputFormat, RunCliInputs,
+    Arguments, CacheArguments, Command, CommandError, OutputFormat, RunArguments, RunCliInputs,
     resolve_run_options,
 };
 use crate::config::ProjectConfig;
@@ -17,28 +17,46 @@ use crate::run::{EvidenceMode, LoadMutants, RunError};
 use crate::workers::run_loop::LoopChoice;
 
 struct RunOptions {
+    project: Option<PathBuf>,
+    diff: Option<String>,
     format: Option<OutputFormat>,
+    jobs: Option<usize>,
     mutants: Option<Vec<u32>>,
     gate: ScoreGate,
 }
 
-fn parse_run(options: &[&str]) -> Result<RunOptions, clap::Error> {
-    let arguments = ["tsmutant", "run", "project"].iter().chain(options);
-    let Command::Run {
+fn parse_argv(argv: &[&str]) -> Result<RunOptions, clap::Error> {
+    let parsed = Arguments::try_parse_from(argv)?;
+    let RunArguments {
+        project,
+        diff,
         format,
+        jobs,
         mutants,
         gate,
         ..
-    } = Arguments::try_parse_from(arguments)?.command
-    else {
-        panic!("the command is run");
+    } = match parsed.command {
+        Some(Command::Run(args)) => args,
+        None => parsed.run,
+        _ => panic!("expected run command"),
     };
     let mutants = mutants.map(|numbers| numbers.into_iter().map(u32::from).collect());
     Ok(RunOptions {
+        project,
+        diff,
         format,
+        jobs: jobs.map(NonZeroUsize::get),
         mutants,
         gate,
     })
+}
+
+fn parse_run(options: &[&str]) -> Result<RunOptions, clap::Error> {
+    let argv: Vec<&str> = ["tsmutant", "run", "project"]
+        .into_iter()
+        .chain(options.iter().copied())
+        .collect();
+    parse_argv(&argv)
 }
 
 fn empty_cli() -> RunCliInputs {
@@ -56,6 +74,23 @@ fn empty_cli() -> RunCliInputs {
             no_cache: false,
         },
     }
+}
+
+#[test]
+fn bare_invocation_defaults_to_run_in_current_directory() {
+    let bare = parse_argv(&["tsmutant"]).unwrap();
+    assert_eq!(bare.project, None);
+    assert_eq!(bare.diff, None);
+    assert_eq!(bare.format, None);
+
+    let with_diff = parse_argv(&["tsmutant", "--diff", "-f", "compact", "-j", "4"]).unwrap();
+    assert_eq!(with_diff.project, None);
+    assert_eq!(with_diff.diff.as_deref(), Some("HEAD"));
+    assert_eq!(with_diff.format, Some(OutputFormat::Compact));
+    assert_eq!(with_diff.jobs, Some(4));
+
+    let with_rev = parse_argv(&["tsmutant", "--diff", "origin/main"]).unwrap();
+    assert_eq!(with_rev.diff.as_deref(), Some("origin/main"));
 }
 
 #[test]
@@ -115,6 +150,20 @@ fn a_failed_gate_has_its_own_exit_code() {
 }
 
 #[test]
+fn report_is_only_written_when_configured_or_passed() {
+    let dir = TempDir::new().unwrap();
+    let project = ProjectRoot::open(dir.path()).unwrap();
+    let default_run =
+        resolve_run_options(&project, &ProjectConfig::default(), empty_cli()).unwrap();
+    assert_eq!(default_run.report, None);
+
+    let mut cli = empty_cli();
+    cli.report = Some(PathBuf::from("out.json"));
+    let with_flag = resolve_run_options(&project, &ProjectConfig::default(), cli).unwrap();
+    assert_eq!(with_flag.report, Some(PathBuf::from("out.json")));
+}
+
+#[test]
 fn config_values_apply_when_cli_flags_are_omitted_and_cli_overrides_them() {
     let dir = TempDir::new().unwrap();
     let project = ProjectRoot::open(dir.path()).unwrap();
@@ -137,7 +186,10 @@ fn config_values_apply_when_cli_flags_are_omitted_and_cli_overrides_them() {
     assert_eq!(from_config.load_mutants, LoadMutants::Ignore);
     assert_eq!(from_config.evidence, EvidenceMode::Reaching);
     assert_eq!(from_config.format, OutputFormat::Compact);
-    assert_eq!(from_config.report, project.path().join("out/report.json"));
+    assert_eq!(
+        from_config.report,
+        Some(project.path().join("out/report.json"))
+    );
     assert_eq!(from_config.cache, Some(project.path().join("out/cache")));
     assert_eq!(from_config.gate.min_score, Some(Percent::new(85.0).unwrap()));
     assert!(from_config.gate.fail_on_survivors);
