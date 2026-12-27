@@ -19,10 +19,13 @@ import { after, describe, test } from 'node:test';
 import { MalformedInput } from '../parse.ts';
 import { directoryState } from '../dev/directory-state.ts';
 import { runStockPath } from '../dev/stock-path-run.ts';
+import { installedVitest } from '../stock/installed-vitest.ts';
 import { InstrumentedSource } from '../stock/plugin/instrumented-source.ts';
 
 const binary = process.env['TSMUTANT_BINARY'];
 const skip = binary === undefined && 'TSMUTANT_BINARY is not set';
+const { majorVersion } = installedVitest(import.meta.dirname);
+const skipNested = majorVersion < 5 && 'vitest 4 ignores test.projects in the config file of a project';
 const instrumentedBuilds = ['baseline', 'mutant'] as const;
 
 interface RecordedMutant {
@@ -325,7 +328,13 @@ describe('the stock path plugin', { skip, concurrency: 4 }, () => {
     [
       `browser: {
         enabled: true,
-        provider: { name: 'none', serverFactory: () => {} },
+        provider: {
+          name: 'none',
+          serverFactory: () => ({
+            plugins: [],
+            config: () => ({}),
+          }),
+        },
         instances: [{ browser: 'chromium' }],
       }`,
       'the browser mode',
@@ -355,12 +364,13 @@ describe('the stock path plugin', { skip, concurrency: 4 }, () => {
   }
 });
 
+const activeMutant = JSON.stringify(join(import.meta.dirname, '../dev/active-mutant.ts'));
+
 test('each test project gets the instrumented source', { skip }, async (context) => {
   const project = (tests: string): string =>
     `import base from '../../vitest.config.ts';
      const alias = { ...base.resolve.alias, '~lib': new URL('../../src/lib', import.meta.url).pathname };
      export default { ...base, resolve: { alias }, server: { fs: { strict: false } }, test: { ...base.test, ${tests} } };`;
-  const activeMutant = JSON.stringify(join(import.meta.dirname, '../dev/active-mutant.ts'));
   const shared = `setupFiles: [${activeMutant}, '../../tests/setup.ts'], globalSetup: ['../../tests/global-setup.ts']`;
   const shop = new Shop({
     'packages/named/package.json': '{ "name": "@shop/named", "type": "module" }',
@@ -400,6 +410,41 @@ test('each test project gets the instrumented source', { skip }, async (context)
     'tests/checkout.test.ts',
     'tests/query.test.ts',
   ]);
+});
+
+test('a test project in a config file keeps its own name and root', { skip }, async (context) => {
+  const shop = new Shop({
+    'src/tax/vitest.config.ts': `export default {
+      root: './rules',
+      server: { fs: { strict: false } },
+      test: { name: 'tax rules', globals: true, setupFiles: [${activeMutant}] },
+    };`,
+    'src/tax/rules/double.ts': 'export const double = (amount: number): number => amount * 2;\n',
+    'src/tax/rules/double.test.ts': `import { double } from './double';
+      test('doubles', () => expect(double(4)).toBe(8));`,
+    'src/tax/outside.test.ts': `test('is outside the root', () => {});`,
+  });
+  context.after(() => shop.remove());
+  const settings = `{ test: { projects: ['./src/tax/vitest.config.ts'] } }`;
+  const stock = await shop.run({ build: 'none', settings });
+  deepEqual([stock.error, stock.projects], [null, ['tax rules']]);
+  const instrumented = await shop.run({ settings });
+  deepEqual([instrumented.error, instrumented.projects], [null, stock.projects]);
+  deepEqual(instrumented.results, stock.results);
+  const mutant = shop.mutant('src/tax/rules/double.ts', 'amount / 2');
+  deepEqual(failedFiles(await shop.run({ settings, mutant })), ['src/tax/rules/double.test.ts']);
+});
+
+test('stops with a config file that has its own test projects', { skip: skip || skipNested }, async (context) => {
+  const shop = new Shop({
+    'packages/all/vitest.config.ts': `export default { test: { projects: [{ test: { name: 'nested' } }] } };`,
+  });
+  context.after(() => shop.remove());
+  const { error } = await shop.run({
+    settings: `{ test: { projects: ['./packages/all/vitest.config.ts'] } }`,
+  });
+  equal(error?.name, 'UnsupportedTestProject');
+  ok(error.message.includes('which has its own test.projects'));
 });
 
 test('a module that changed after the instrument command stops the run', { skip }, async (context) => {

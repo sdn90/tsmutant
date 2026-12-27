@@ -15,7 +15,11 @@ const member = (owner: object, name: string): JsonObject & object =>
 const publicApi = (): JsonObject =>
   object(Reflect.get(globalThis, '__vitest_index__'), 'the vitest API');
 
-function firstReader<Owner extends object>(prototype: Owner, name: string, read: () => void): Owner {
+function findFirstReader<Owner extends object>(
+  prototype: Owner,
+  name: string,
+  read: () => void,
+): Owner | undefined {
   const property = Reflect.getOwnPropertyDescriptor(prototype, name);
   const original: unknown = property?.value;
   if (typeof original !== 'function') throw new TypeError(`${name} is not a method`);
@@ -32,6 +36,11 @@ function firstReader<Owner extends object>(prototype: Owner, name: string, read:
   } finally {
     Object.defineProperty(prototype, name, property!);
   }
+  return reader;
+}
+
+function firstReader<Owner extends object>(prototype: Owner, name: string, read: () => void): Owner {
+  const reader = findFirstReader(prototype, name, read);
   if (reader === undefined) throw new TypeError(`vitest does not use ${name}`);
   return reader;
 }
@@ -41,8 +50,8 @@ const unusedPlugin = (): void => {};
 const pluginsOf = (chai: JsonObject): object =>
   firstReader(Array.prototype, 'indexOf', () => method(chai, 'use')(unusedPlugin));
 
-const mocksOf = (vi: JsonObject): Set<unknown> =>
-  firstReader(Set.prototype, 'forEach', () => method(vi, 'clearAllMocks')());
+const mocksThatVitestHolds = (vi: JsonObject): Set<unknown> | undefined =>
+  findFirstReader(Set.prototype, 'forEach', () => method(vi, 'clearAllMocks')());
 
 export function objectsThatTestsExtend(): readonly object[] {
   const { chai, expect } = publicApi();
@@ -69,7 +78,10 @@ export function undoTestDoubles(): void {
 }
 
 export function forgetTestDoubles(): void {
-  mocksOf(member(publicApi(), 'vi')).clear();
+  const vi = member(publicApi(), 'vi');
+  const held = mocksThatVitestHolds(vi);
+  if (held === undefined) method(vi, 'resetAllMocks')();
+  else held.clear();
 }
 
 const workerState = (): JsonObject =>

@@ -44,6 +44,15 @@ for (const pool of poolNames) {
     await compareRandomRuns(context, { pool, globals: true }, specs, 30);
   });
 
+  test(`a test that ends the process in kept ${pool} does not end the worker`, async (context) => {
+    const { run, worker } = await openKeptLane(context, { pool });
+    const before = worker.runsOfWorker;
+    for (let round = 1; round <= 3; round++) {
+      equal((await run('leaves-state.spec.ts', round)).kind, 'finished');
+    }
+    equal(worker.runsOfWorker, before + 3);
+  });
+
   test(`a run in ${pool} that cannot be undone gets a new worker with a reason`, async (context) => {
     const stock = await openLane(context, { pool });
     const kept = await openKeptLane(context, { pool });

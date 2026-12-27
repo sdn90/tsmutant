@@ -1,11 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
-import type { EnvironmentModuleNode, Plugin } from 'vite';
+import type { EnvironmentModuleNode, Plugin, ResolvedConfig } from 'vite';
 import type {} from 'vitest/config';
 import type { TestProject, Vitest } from 'vitest/node';
 
 import { json, list, object, text } from '../../parse.ts';
+import type { InstalledVitest } from '../installed-vitest.ts';
 import { AuxiliaryWorkers } from './auxiliary-workers.ts';
 import type { InstrumentedSource } from './instrumented-source.ts';
 import { switchModule } from './instrumentation.ts';
@@ -55,11 +56,20 @@ function sourcesOfBundle(entry: string): readonly string[] {
   return [...sources];
 }
 
+function modulesLoadedByNode(project: TestProject): readonly string[] {
+  const { externalizeCache } = object(Reflect.get(project, '_resolver'), 'the vitest resolver');
+  if (!(externalizeCache instanceof Map)) {
+    throw new TypeError('vitest has no map of the modules that Node loads');
+  }
+  return [...externalizeCache.values()].filter((path) => typeof path === 'string');
+}
+
 export function uninstrumentedModules(
-  { vite, vitest, name }: TestProject,
+  project: TestProject,
   source: InstrumentedSource,
   loadedBesideVite: readonly string[] = [],
 ): readonly string[] {
+  const { vite } = project;
   const found = new Set<string>();
   for (const file of loadedBesideVite.flatMap((path) => [path, ...sourcesOfBundle(path)])) {
     const module = source.moduleAt(file);
@@ -72,8 +82,7 @@ export function uninstrumentedModules(
       if (module !== undefined) found.add(module.id);
     }
   }
-  const { externalized = {} } = vitest.state.metadata[name] ?? {};
-  for (const external of Object.values(externalized)) {
+  for (const external of modulesLoadedByNode(project)) {
     const path = external.replace(/^file:\/\//, '').replace(/\?.*$/, '');
     const own = path.startsWith(vite.config.cacheDir) ? sourcesOfBundle(path) : [path];
     for (const file of own) {
@@ -84,23 +93,35 @@ export function uninstrumentedModules(
   return [...found].sort();
 }
 
-function failOnUnsupportedSettings({ name, config }: TestProject): void {
-  if (config.browser.enabled) throw new UnsupportedVitestSetting(name, 'the browser mode');
+function failOnBrowserMode({ test }: ResolvedConfig): void {
+  if (test?.projects !== undefined || !test?.browser?.enabled) return;
+  const name = typeof test.name === 'string' ? test.name : (test.name?.label ?? '');
+  throw new UnsupportedVitestSetting(name, 'the browser mode');
+}
+
+function failWithoutModuleRunner({ name, config }: TestProject): void {
   if (config.experimental.viteModuleRunner === false) {
     throw new UnsupportedVitestSetting(name, 'experimental.viteModuleRunner: false');
   }
 }
 
-export function completeness(source: InstrumentedSource): {
+export function completeness(
+  source: InstrumentedSource,
+  { majorVersion }: InstalledVitest,
+): {
   readonly inEachProject: Plugin;
   readonly inRootProject: Plugin;
 } {
   const checked = new Set<Vitest>();
+  const failWithoutInstrumentedProject = (): void => {
+    if (checked.size === 0) throw new NoInstrumentedProject();
+  };
   const auxiliaryWorkers = new AuxiliaryWorkers();
   const inEachProject: Plugin = {
     name: 'tsmutant:completeness',
+    configResolved: failOnBrowserMode,
     configureVitest({ vitest, project }) {
-      failOnUnsupportedSettings(project);
+      failWithoutModuleRunner(project);
       if (checked.has(vitest)) return;
       checked.add(vitest);
       vitest.config.reporters.push({
@@ -121,8 +142,13 @@ export function completeness(source: InstrumentedSource): {
     name: 'tsmutant:completeness-of-projects',
     configureServer: {
       order: 'post',
-      handler() {
-        if (checked.size === 0) throw new NoInstrumentedProject();
+      handler({ config: { test = {} } }) {
+        const projectsHaveStarted = majorVersion < 5;
+        if (projectsHaveStarted) return failWithoutInstrumentedProject();
+        test.reporters = [
+          ...[test.reporters ?? []].flat(),
+          { onTestRunStart: failWithoutInstrumentedProject },
+        ] as NonNullable<typeof test.reporters>;
       },
     },
   };

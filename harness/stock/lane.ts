@@ -114,6 +114,7 @@ export class StockLane {
     await this.close();
     const { root, instrumentedSource, cacheDirectory } = this.#files;
     const plugins = stockPathPlugins({
+      root,
       instrumentedSource,
       build,
       cacheDirectory: join(cacheDirectory, build),

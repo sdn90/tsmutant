@@ -2,6 +2,7 @@ import { join } from 'node:path';
 
 import type { Plugin } from 'vite';
 import type {} from 'vitest/config';
+import type { VitestPluginContext } from 'vitest/node';
 
 import type { InstrumentedSource } from './instrumented-source.ts';
 
@@ -27,6 +28,9 @@ const moduleStart = 'globalThis.__tsmutant.moduleStarted?.();';
 const moduleEnd = 'globalThis.__tsmutant.moduleEnded?.();';
 const textBeforeFirstStatement =
   /^(?:#!.*|\s+|\/\/.*|\/\*[\s\S]*?\*\/|(['"])use [^'"\n]*\1;?)*/;
+
+type DefineCacheKey = VitestPluginContext['experimental_defineCacheKeyGenerator'];
+type PluginContext = VitestPluginContext & { readonly defineCacheKeyGenerator?: DefineCacheKey };
 
 type MappedCode = Pick<ReturnType<InstrumentedSource['read']>, 'code' | 'map'>;
 
@@ -62,7 +66,9 @@ export const instrumentation = (source: InstrumentedSource): Plugin => ({
   configResolved({ server }) {
     server.fs.allow.push(harnessDirectory);
   },
-  configureVitest({ experimental_defineCacheKeyGenerator: defineCacheKey }) {
+  configureVitest(context: PluginContext) {
+    const defineCacheKey =
+      context.defineCacheKeyGenerator ?? context.experimental_defineCacheKeyGenerator;
     defineCacheKey(({ id }) => {
       const module = source.moduleWithCodeOf(id);
       return module?.kind === 'instrumented' ? source.code(module.files) : undefined;

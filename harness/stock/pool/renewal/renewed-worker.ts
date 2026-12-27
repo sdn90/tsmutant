@@ -36,6 +36,12 @@ let globalsWithPage: Properties = new Map();
 let environment: unknown;
 let beforeTests: ProcessState | undefined;
 let receive: Listener | undefined;
+let exitThatThrows: typeof process.exit | undefined;
+
+function keepExitThatThrows(): void {
+  exitThatThrows ??= process.exit;
+  process.exit = exitThatThrows;
+}
 
 function readStateWhenFilesStart(context: JsonObject): void {
   const files = context['files'];
@@ -44,6 +50,7 @@ function readStateWhenFilesStart(context: JsonObject): void {
     value: () => {
       endWorkerStart();
       forgetLateImports();
+      keepExitThatThrows();
       beforeTests = readProcessState(
         objectsThatTestsExtend(),
         environment === 'happy-dom' ? 'shares its classes' : 'has its own classes',

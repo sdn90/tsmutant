@@ -1,6 +1,7 @@
-import { deepEqual, equal, ok } from 'node:assert/strict';
+import { deepEqual, equal, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { openVitest } from '../stock/instance.ts';
 import { StockProject } from './stock-lane-project.ts';
 
 const config = `
@@ -93,4 +94,22 @@ test('the test files of all projects count, without the tests of packages', (con
   });
   deepEqual([...project.resolveSettings().keys()], ['one/a.test.ts', 'two/b.check.ts']);
   deepEqual([...project.resolveSettings(['two/b.check.ts']).keys()], ['two/b.check.ts']);
+});
+
+test('a benchmark is not a test file', (context) => {
+  const project = new StockProject(context, {
+    'vitest.config.ts': `export default { test: { benchmark: { enabled: true } } };`,
+    'tests/a.bench.ts': `import { it } from 'vitest'; it('is a benchmark', () => {});`,
+    'tests/a.test.ts': `import { it } from 'vitest'; it('runs', () => {});`,
+  });
+  deepEqual([...project.resolveSettings().keys()], ['tests/a.test.ts']);
+});
+
+test('a test project that cannot start gives its own error', async (context) => {
+  const { root } = new StockProject(context, {
+    'vitest.config.ts': `
+      const broken = { name: 'broken', config: () => { throw new Error('no license key'); } };
+      export default { test: { projects: [{ plugins: [broken], test: { name: 'paid' } }] } };`,
+  });
+  await rejects(openVitest(root, []), /no license key/);
 });

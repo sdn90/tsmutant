@@ -27,6 +27,16 @@ export interface OpenedVitest {
   whenTestsStart: () => void;
 }
 
+function failWithEachCause(error: unknown): never {
+  if (!(error instanceof AggregateError)) throw error;
+  throw new Error([error.message, ...error.errors.map(String)].join('\n'), { cause: error });
+}
+
+function isBenchmarkProject({ config }: TestProject): boolean {
+  const benchmark: object = Object(config.benchmark);
+  return Reflect.get(benchmark, 'enabled') === true && 'projectName' in benchmark;
+}
+
 export async function openVitest(
   root: string,
   plugins: readonly Plugin[],
@@ -40,7 +50,7 @@ export async function openVitest(
     whenTestFileStarts: (): void => {},
     whenTestsStart: (): void => {},
   };
-  const vitest = await node.createVitest(
+  const starting = node.createVitest(
     'test',
     {
       root,
@@ -58,6 +68,7 @@ export async function openVitest(
     },
     { plugins: [...plugins] },
   );
+  const vitest = await starting.catch(failWithEachCause);
   return Object.assign(opened, { vitest });
 }
 
@@ -103,7 +114,7 @@ export async function projectsOfTestFiles(
 ): Promise<ReadonlyMap<string, readonly TestProject[]>> {
   const projects = new Map<string, Set<TestProject>>();
   for (const { moduleId, pool, project } of await vitest.globTestSpecifications()) {
-    if (pool === 'typescript') continue;
+    if (pool === 'typescript' || isBenchmarkProject(project)) continue;
     const known = projects.get(moduleId);
     if (known === undefined) projects.set(moduleId, new Set([project]));
     else known.add(project);

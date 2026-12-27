@@ -3,7 +3,12 @@ import { join } from 'node:path';
 import type { Plugin } from 'vite';
 import type {} from 'vitest/config';
 
-export const cacheDirectoryOutsideProject = (directory: string): Plugin => ({
+import type { InstalledVitest } from '../installed-vitest.ts';
+
+export const cacheDirectoryOutsideProject = (
+  directory: string,
+  { majorVersion }: InstalledVitest,
+): Plugin => ({
   name: 'tsmutant:cache-directory',
   enforce: 'pre',
   config: {
@@ -12,10 +17,9 @@ export const cacheDirectoryOutsideProject = (directory: string): Plugin => ({
       const test = (config.test ??= {});
       config.cacheDir = directory;
       if (test.cache !== false) delete test.cache;
-      test.experimental = {
-        ...test.experimental,
-        fsModuleCachePath: join(directory, 'transformed'),
-      };
+      const cache = { fsModuleCachePath: join(directory, 'transformed') };
+      if (majorVersion >= 5) Object.assign(test, cache);
+      else test.experimental = { ...test.experimental, ...cache };
     },
   },
 });
