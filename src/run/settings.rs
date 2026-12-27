@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::baseline::routes::StockReason;
+use crate::modules::resolve::ModuleAlias;
 use crate::workers::error::WorkerError;
 use crate::workers::files::HarnessFiles;
 use crate::workers::run_loop::LoopChoice;
@@ -18,6 +19,7 @@ pub struct RunSettings {
 pub struct ResolvedSuite {
     pub test_files: Vec<PathBuf>,
     pub coverage: CoverageGlobs,
+    pub aliases: Vec<ModuleAlias>,
     pub plan: RoutePlan,
 }
 
@@ -56,6 +58,7 @@ impl RunSettings {
             Ok(ResolvedSuite {
                 test_files,
                 coverage,
+                aliases: vec![],
                 plan,
             })
         };
@@ -78,6 +81,7 @@ impl RunSettings {
                 include: settings.coverage_include,
                 exclude: settings.coverage_exclude,
             },
+            aliases: settings.aliases,
             plan,
         })
     }

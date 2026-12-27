@@ -138,8 +138,11 @@ test('the settings name what sends the project or one file to stock vitest', asy
   const nested = `{ plugins: [false, [Promise.resolve({ name: 'mine' })]] }`;
   deepEqual(await refusalWith(nested), onlyInAuto('plugin mine'));
   const alias = `{ resolve: { alias: { '@': '/src' } } }`;
-  deepEqual(await refusalWith(alias), onlyInAuto('resolve.alias'));
-  deepEqual(await refusalWith(`{ test: { alias: { a: '/a' } } }`), onlyInAuto('test.alias'));
+  const accepted = { projectRefusal: null, unsupported: [] };
+  deepEqual(await refusalWith(alias), accepted);
+  deepEqual(await refusalWith(`{ test: { alias: { a: '/a' } } }`), accepted);
+  const pattern = `{ resolve: { alias: [{ find: /^@/, replacement: '/src' }] } }`;
+  deepEqual(await refusalWith(pattern), onlyInAuto('resolve.alias'));
   deepEqual(await refusalWith(`{ test: { retry: 1 } }`), {
     projectRefusal: 'project setting: retry',
     unsupported: ['project setting: retry'],

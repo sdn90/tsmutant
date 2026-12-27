@@ -8,12 +8,12 @@ pub mod javascript;
 pub mod manifest;
 pub mod numbering;
 pub mod project;
+pub mod resolve;
 pub mod specifiers;
 pub mod spelling;
 
 mod format;
 mod output;
-mod resolve;
 
 #[cfg(test)]
 mod tests;

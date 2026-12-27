@@ -7,9 +7,10 @@ use oxc::span::SourceType;
 
 use crate::modules::error::BuildError;
 use crate::modules::format::ModuleFormat;
-use crate::modules::graph::{ModuleContent, load_graph};
+use crate::modules::graph::{ModuleContent, load_graph_with_aliases};
 use crate::modules::manifest::ModuleId;
 use crate::modules::project::{DEPENDENCY_DIRECTORY, ProjectRoot};
+use crate::modules::resolve::ModuleAlias;
 use crate::modules::spelling::spelled_as_on_disk;
 
 const DEFAULT_AUTO_MUTATE: &str = "src/**";
@@ -98,6 +99,7 @@ pub fn find_auto_source_files(
     coverage_include: Option<&[String]>,
     coverage_exclude: &[String],
     extra_files: &[PathBuf],
+    aliases: &[ModuleAlias],
 ) -> Result<SourceFiles, BuildError> {
     if let Some(patterns) = coverage_include {
         let include: Vec<Glob> = patterns
@@ -175,7 +177,7 @@ pub fn find_auto_source_files(
         }
     }
 
-    let graph = load_graph(root, &sources)?;
+    let graph = load_graph_with_aliases(root, &sources, aliases)?;
     for (id, module) in &graph {
         if sources.tests.contains(id) || is_excluded_helper(id.path()) {
             continue;

@@ -195,17 +195,18 @@ fn auto_discovery_uses_coverage_include_then_src_then_test_imports_without_helpe
             .collect()
     };
 
-    let from_imports = find_auto_source_files(&root, vec![test_file.clone()], None, &[], &[]).unwrap();
+    let from_imports =
+        find_auto_source_files(&root, vec![test_file.clone()], None, &[], &[], &[]).unwrap();
     assert_eq!(relative(&from_imports), ["js-new/math.ts"]);
 
     let extra = vec![root.path().join("js-new/new-file.ts")];
     let with_extra =
-        find_auto_source_files(&root, vec![test_file.clone()], None, &[], &extra).unwrap();
+        find_auto_source_files(&root, vec![test_file.clone()], None, &[], &extra, &[]).unwrap();
     assert_eq!(relative(&with_extra), ["js-new/math.ts", "js-new/new-file.ts"]);
 
     let include = vec!["js-new/**/*.ts".into()];
     let exclude = vec!["js-new/new-file.ts".into()];
     let from_coverage =
-        find_auto_source_files(&root, vec![test_file], Some(&include), &exclude, &[]).unwrap();
+        find_auto_source_files(&root, vec![test_file], Some(&include), &exclude, &[], &[]).unwrap();
     assert_eq!(relative(&from_coverage), ["js-new/math.ts"]);
 }

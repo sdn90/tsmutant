@@ -7,12 +7,15 @@ use rayon::prelude::*;
 use crate::modules::closure::{ImportClosure, closures_in};
 use crate::modules::discovery::SourceFiles;
 use crate::modules::error::{BuildError, ModuleError, all_or_errors};
-use crate::modules::graph::{GraphModule, ModuleContent, ModuleGraph, Script, load_graph};
+use crate::modules::graph::{
+    GraphModule, ModuleContent, ModuleGraph, Script, load_graph_with_aliases,
+};
 use crate::modules::javascript::{json_module_body, module_runner_body, strip_types};
 use crate::modules::manifest::{Manifest, ModuleId, ModuleRecord, MutantRange, TestFileRecord};
 use crate::modules::numbering::{MutatedSource, number_mutants};
 use crate::modules::output::StagedOutput;
 use crate::modules::project::ProjectRoot;
+use crate::modules::resolve::ModuleAlias;
 use crate::mutants::collect::collect_sites;
 use crate::mutants::id::MutantId;
 use crate::mutants::instrument::{baseline_build, mutant_build};
@@ -35,8 +38,17 @@ pub fn build_project(
     files: &SourceFiles,
     directory: &Path,
 ) -> Result<ProjectBuild, BuildError> {
+    build_project_with_aliases(root, files, &[], directory)
+}
+
+pub fn build_project_with_aliases(
+    root: &ProjectRoot,
+    files: &SourceFiles,
+    aliases: &[ModuleAlias],
+    directory: &Path,
+) -> Result<ProjectBuild, BuildError> {
     let output = StagedOutput::create(directory)?;
-    let graph = load_graph(root, files)?;
+    let graph = load_graph_with_aliases(root, files, aliases)?;
     let numbered = number_mutants(&mutated_sources(files, &graph))?;
     let bodies = graph
         .par_iter()

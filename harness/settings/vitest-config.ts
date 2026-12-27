@@ -14,10 +14,16 @@ type VitestConfig = Awaited<ReturnType<VitestNode['resolveConfig']>>['vitestConf
 const supportedMajorVersion = 4;
 const configReader = 'tsmutant:config-reader';
 
+interface ModuleAlias {
+  readonly find: string;
+  readonly replacement: string;
+}
+
 export interface ResolvedProject extends ProjectSettings {
   readonly testFiles: readonly string[];
   readonly projectRefusal: string | null;
   readonly fileRefusals: Readonly<Record<string, string>>;
+  readonly aliases: readonly ModuleAlias[];
   readonly coverageInclude: readonly string[] | null;
   readonly coverageExclude: readonly string[];
 }
@@ -57,13 +63,40 @@ async function pluginNames(plugins: unknown): Promise<readonly string[]> {
   return isEmpty(plugin) ? [] : [String(Reflect.get(Object(plugin), 'name'))];
 }
 
+type AliasOptions = NonNullable<UserConfig['resolve']>['alias'];
+type AliasEntry = Readonly<Record<'find' | 'replacement' | 'customResolver', unknown>>;
+
+function aliasEntries(alias: AliasOptions): readonly AliasEntry[] {
+  return Array.isArray(alias)
+    ? alias.map(({ find, replacement, customResolver }) => ({ find, replacement, customResolver }))
+    : Object.entries(alias ?? {}).map(([find, replacement]) => ({
+        find,
+        replacement,
+        customResolver: undefined,
+      }));
+}
+
+function moduleAlias({ find, replacement, customResolver }: AliasEntry): ModuleAlias | undefined {
+  return typeof find === 'string' &&
+    typeof replacement === 'string' &&
+    customResolver === undefined
+    ? { find, replacement }
+    : undefined;
+}
+
+const needsVite = (alias: AliasOptions): boolean =>
+  aliasEntries(alias).some((entry) => moduleAlias(entry) === undefined);
+
 async function settingsOfVitePipeline(config: UserConfig): Promise<readonly string[]> {
   const plugins = await pluginNames(config.plugins);
   const resolveSettings = Object.entries(config.resolve ?? {})
-    .filter(([name, value]) => name !== sameInFastLoop && !isEmpty(value))
+    .filter(([name, value]) =>
+      name === 'alias'
+        ? needsVite(config.resolve?.alias)
+        : name !== sameInFastLoop && !isEmpty(value),
+    )
     .map(([name]) => `resolve.${name}`);
   const others = [
-    ['test.alias', config.test?.alias],
     ['esbuild', config.esbuild],
     ['oxc', Reflect.get(config, 'oxc')],
   ] as const;
@@ -72,6 +105,7 @@ async function settingsOfVitePipeline(config: UserConfig): Promise<readonly stri
       .filter((name) => name !== configReader && !/^vitest(?::|$)/.test(name))
       .map((name) => `plugin ${name}`),
     ...resolveSettings,
+    ...(needsVite(config.test?.alias) ? ['test.alias'] : []),
     ...others.filter(([, value]) => !isEmpty(value)).map(([name]) => name),
   ].map((setting) => `project setting: ${setting}`);
 }
@@ -118,6 +152,9 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
     testFiles,
     projectRefusal: unsupported[0] ?? ownPipeline[0] ?? null,
     fileRefusals: refusalsOfFiles(testFiles, config.environment),
+    aliases: aliasEntries(resolved.viteConfig?.resolve?.alias).flatMap(
+      (entry) => moduleAlias(entry) ?? [],
+    ),
     coverageInclude: config.coverage.include ?? null,
     coverageExclude: config.coverage.exclude ?? [],
     environment: config.environment,

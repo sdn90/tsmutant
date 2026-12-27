@@ -23,7 +23,7 @@ use crate::baseline::routes::RoutedBaseline;
 use crate::changes::error::ChangesError;
 use crate::changes::git::changed_files;
 use crate::changes::lines::ChangedFiles;
-use crate::modules::build::{ProjectBuild, build_project};
+use crate::modules::build::{ProjectBuild, build_project_with_aliases};
 use crate::modules::discovery::{find_auto_source_files, find_source_files};
 use crate::modules::error::BuildError;
 use crate::modules::graph::ModuleGraph;
@@ -142,6 +142,7 @@ pub fn run_project(
     let ResolvedSuite {
         test_files,
         coverage,
+        aliases,
         plan,
     } = suite;
     let build_directory = inside("build");
@@ -161,10 +162,11 @@ pub fn run_project(
                     coverage.include.as_deref(),
                     &coverage.exclude,
                     &changed,
+                    &aliases,
                 )?
             }
         };
-        let build = build_project(project, &sources, &build_directory)?;
+        let build = build_project_with_aliases(project, &sources, &aliases, &build_directory)?;
         Ok::<_, RunError>((sources, build))
     })?;
     let in_changed_lines = changes

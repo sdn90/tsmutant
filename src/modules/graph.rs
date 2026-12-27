@@ -11,7 +11,7 @@ use crate::modules::format::ModuleFormat;
 use crate::modules::javascript::{UnusedImports, strip_types};
 use crate::modules::manifest::{Dependency, DependencyTarget, ModuleId};
 use crate::modules::project::ProjectRoot;
-use crate::modules::resolve::ModuleResolver;
+use crate::modules::resolve::{ModuleAlias, ModuleResolver};
 use crate::modules::specifiers::{ModuleReferences, module_references};
 use crate::mutants::source;
 
@@ -44,7 +44,21 @@ impl GraphModule {
 pub type ModuleGraph = BTreeMap<ModuleId, GraphModule>;
 
 pub fn load_graph(root: &ProjectRoot, files: &SourceFiles) -> Result<ModuleGraph, BuildError> {
-    let resolver = ModuleResolver::new(root, files);
+    load_graph_with(&ModuleResolver::new(root, files), files)
+}
+
+pub fn load_graph_with_aliases(
+    root: &ProjectRoot,
+    files: &SourceFiles,
+    aliases: &[ModuleAlias],
+) -> Result<ModuleGraph, BuildError> {
+    load_graph_with(&ModuleResolver::with_aliases(root, files, aliases), files)
+}
+
+fn load_graph_with(
+    resolver: &ModuleResolver<'_>,
+    files: &SourceFiles,
+) -> Result<ModuleGraph, BuildError> {
     let mut graph = ModuleGraph::new();
     let mut frontier: BTreeSet<ModuleId> = files
         .tests
@@ -55,7 +69,7 @@ pub fn load_graph(root: &ProjectRoot, files: &SourceFiles) -> Result<ModuleGraph
     while !frontier.is_empty() {
         let loaded = frontier
             .par_iter()
-            .map(|id| Ok((id.clone(), load_module(&resolver, id)?)))
+            .map(|id| Ok((id.clone(), load_module(resolver, id)?)))
             .collect();
         graph.extend(all_or_errors(loaded)?);
         frontier = graph

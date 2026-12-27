@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use oxc_resolver::{ResolveError, ResolveOptions, Resolver, TsconfigDiscovery};
+use serde::{Deserialize, Serialize};
 
 use crate::modules::discovery::SourceFiles;
 use crate::modules::format::ModuleFormat;
@@ -12,17 +13,41 @@ use crate::modules::spelling::spelled_as_on_disk;
 
 const NATIVE_EXTENSIONS: [&str; 2] = ["node", "wasm"];
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleAlias {
+    pub find: String,
+    pub replacement: String,
+}
+
+impl ModuleAlias {
+    fn rewrite(&self, specifier: &str) -> Option<String> {
+        let rest = specifier.strip_prefix(&self.find)?;
+        let is_match = self.find.ends_with('/') || rest.is_empty() || rest.starts_with('/');
+        is_match.then(|| format!("{}{rest}", self.replacement))
+    }
+}
+
 pub struct ModuleResolver<'p> {
     root: &'p ProjectRoot,
     files: &'p SourceFiles,
+    aliases: &'p [ModuleAlias],
     resolver: Resolver,
 }
 
 impl<'p> ModuleResolver<'p> {
     pub fn new(root: &'p ProjectRoot, files: &'p SourceFiles) -> Self {
+        Self::with_aliases(root, files, &[])
+    }
+
+    pub fn with_aliases(
+        root: &'p ProjectRoot,
+        files: &'p SourceFiles,
+        aliases: &'p [ModuleAlias],
+    ) -> Self {
         Self {
             root,
             files,
+            aliases,
             resolver: Resolver::new(vitest_resolve_options()),
         }
     }
@@ -39,6 +64,11 @@ impl<'p> ModuleResolver<'p> {
     }
 
     pub fn resolve(&self, importer: &ModuleId, specifier: &str) -> DependencyTarget {
+        let aliased = self
+            .aliases
+            .iter()
+            .find_map(|alias| alias.rewrite(specifier));
+        let specifier = aliased.as_deref().unwrap_or(specifier);
         match self.resolver.resolve_file(importer.path(), specifier) {
             Ok(resolution) => match resolution.query() {
                 Some(query) => DependencyTarget::Unsupported(format!(

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::modules::manifest::ModuleId;
+use crate::modules::resolve::ModuleAlias;
 use crate::workers::error::WorkerError;
 use crate::workers::files::HarnessFiles;
 
@@ -28,6 +29,8 @@ pub struct FastSettings {
     pub test_files: Vec<PathBuf>,
     pub project_refusal: Option<String>,
     pub file_refusals: BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    pub aliases: Vec<ModuleAlias>,
     #[serde(default)]
     pub coverage_include: Option<Vec<String>>,
     #[serde(default)]
