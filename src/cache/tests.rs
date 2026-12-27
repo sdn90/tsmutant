@@ -8,13 +8,16 @@ use globset::Glob;
 use proptest::prelude::*;
 use tempfile::TempDir;
 
+use crate::cache::digest::Digest;
 use crate::cache::inputs::packages_visible_from;
 use crate::cache::key::{FileKeys, KeyInputs};
 use crate::cache::node_files::refuse_files_that_node_loads;
 use crate::cache::outcomes::RunOutcomes;
 use crate::cache::refusal::Refusal;
+use crate::cache::setup_files::read_setup_files;
 use crate::modules::build::build_project;
 use crate::modules::discovery::find_source_files;
+use crate::modules::manifest::ModuleId;
 use crate::modules::project::ProjectRoot;
 use crate::mutants::id::MutantId;
 use crate::schedule::plan::SelectedTests;
@@ -53,8 +56,12 @@ impl Files {
     }
 
     fn keys_for(&self, stock: Option<&StockLoads>) -> FileKeys {
+        self.keys_with_mutants_in("src/**", stock)
+    }
+
+    fn keys_with_mutants_in(&self, mutated: &str, stock: Option<&StockLoads>) -> FileKeys {
         let root = ProjectRoot::open(self.directory.path()).unwrap();
-        let sources = find_source_files(&root, &[Glob::new("src/**").unwrap()], None).unwrap();
+        let sources = find_source_files(&root, &[Glob::new(mutated).unwrap()], None).unwrap();
         let build = build_project(&root, &sources, &self.build.path().join("build")).unwrap();
         let settings = self.build.path().join("settings.json");
         fs::write(&settings, "{}").unwrap();
@@ -79,6 +86,28 @@ impl Files {
 
     fn refusal(&self) -> Option<Refusal> {
         self.keys().remove(&TestFileId(0)).unwrap().err()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        let root = fs::canonicalize(self.directory.path()).unwrap();
+        root.join(name)
+    }
+
+    fn loads(&self, setup_files: &[&str], modules_by_test_file: &[(&str, &[&str])]) -> StockLoads {
+        let loaded = |names: &[&str]| LoadedModules::Modules {
+            modules: names
+                .iter()
+                .map(|name| ModuleId::from_path(&self.path(name)).unwrap())
+                .collect(),
+        };
+        StockLoads {
+            setup_files: setup_files.iter().map(|name| self.path(name)).collect(),
+            has_global_setup: false,
+            by_test_file: modules_by_test_file
+                .iter()
+                .map(|(test_file, modules)| (self.path(test_file), loaded(modules)))
+                .collect(),
+        }
     }
 }
 
@@ -179,15 +208,194 @@ fn equal_inputs_have_a_different_key_in_each_run_loop() {
         ("node_modules/tool/index.js", "export default 1;"),
         ("src/a.spec.ts", "import a from 'tool'; a;"),
     ]);
-    let spec = fs::canonicalize(project.directory.path().join("src/a.spec.ts")).unwrap();
-    let stock = StockLoads {
-        has_setup_files: false,
-        by_test_file: BTreeMap::from([(spec, LoadedModules::Modules { modules: vec![] })]),
-    };
+    let stock = project.loads(&[], &[("src/a.spec.ts", &[])]);
     let [in_fast, in_stock] = [project.keys(), project.keys_for(Some(&stock))];
     assert!(in_fast[&TestFileId(0)].is_ok());
     assert!(in_stock[&TestFileId(0)].is_ok());
     assert_ne!(in_fast, in_stock);
+}
+
+const SPEC: &str = "src/a.spec.ts";
+const SETUP: &str = "test/setup.ts";
+
+fn key_with_setup_file(project: &Files, modules: &[&str]) -> Result<Digest, Refusal> {
+    let loads = project.loads(&[SETUP], &[(SPEC, modules)]);
+    project
+        .keys_for(Some(&loads))
+        .remove(&TestFileId(0))
+        .unwrap()
+}
+
+#[test]
+fn the_key_of_a_stock_file_holds_the_modules_of_its_setup_file() {
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        (SETUP, "import './below';"),
+        ("test/below.ts", "export const below = 1;"),
+    ]);
+    let loaded = [SPEC, "src/mutated.ts", SETUP, "test/below.ts"];
+    let key = || key_with_setup_file(&project, &loaded).unwrap();
+    let first = key();
+    assert_eq!(key(), first);
+    project.write(SETUP, "import './below'; globalThis.a = 1;");
+    let with_other_setup = key();
+    assert_ne!(with_other_setup, first);
+    project.write("test/below.ts", "export const below = 2;");
+    assert_ne!(key(), with_other_setup);
+}
+
+#[test]
+fn the_digest_of_a_setup_file_changes_without_the_digest_of_the_project() {
+    let project = Files::new(&[
+        (SETUP, "import './below';"),
+        ("test/below.ts", "export const below = 1;"),
+    ]);
+    let root = ProjectRoot::open(project.directory.path()).unwrap();
+    let digest = || {
+        read_setup_files(&root, &[project.path(SETUP)], &BTreeMap::new())
+            .into_values()
+            .map(|file| file.unwrap().modules)
+            .collect::<Vec<_>>()
+    };
+    let first = digest();
+    assert_eq!(digest(), first);
+    project.write("test/below.ts", "export const below = 2;");
+    let with_other_import = digest();
+    assert_ne!(with_other_import, first);
+    project.write(SETUP, "import './below'; globalThis.a = 1;");
+    assert_ne!(digest(), with_other_import);
+}
+
+#[test]
+fn a_setup_file_that_can_read_other_data_has_no_key() {
+    let with_setup = |setup: &str| {
+        let project = Files::new(&[
+            (SPEC, "import './mutated';"),
+            (SETUP, setup),
+            ("test/reads.ts", "import 'node:fs';"),
+        ]);
+        let loaded = [SPEC, "src/mutated.ts", SETUP, "test/reads.ts"];
+        (project.path(SETUP), key_with_setup_file(&project, &loaded))
+    };
+    let reads_files = || Refusal::BuiltinReachesOutside("fs".into());
+    for (setup, expected) in [
+        ("import fs from 'node:fs'; fs;", reads_files()),
+        ("import './reads';", reads_files()),
+        ("const a = './reads'; import(a);", Refusal::ComputedImport),
+        ("fetch('a');", Refusal::NameReachesOutside("fetch")),
+        ("import './hop';", Refusal::UnsupportedImport),
+        ("import './style.css';", Refusal::UnsupportedImport),
+        ("export const = ;", Refusal::NotAProjectModule),
+    ] {
+        let (file, key) = with_setup(setup);
+        let reason = Box::new(expected);
+        assert_eq!(key, Err(Refusal::SetupFile { file, reason }), "{setup}");
+    }
+}
+
+#[test]
+fn a_setup_file_that_is_not_a_project_module_has_no_key() {
+    let elsewhere = TempDir::new().unwrap();
+    let outside = fs::canonicalize(elsewhere.path()).unwrap().join("setup.ts");
+    fs::write(&outside, "export {};").unwrap();
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        ("node_modules/tool/setup.js", "export {};"),
+    ]);
+    for setup_file in [
+        project.path("test/missing.ts"),
+        project.path("node_modules/tool/setup.js"),
+        outside,
+    ] {
+        let mut loads = project.loads(&[], &[]);
+        loads.setup_files = vec![setup_file.clone()];
+        for loaded in [
+            LoadedModules::Unknown,
+            LoadedModules::Modules {
+                modules: vec![ModuleId::from_path(&setup_file).unwrap()],
+            },
+        ] {
+            loads.by_test_file = BTreeMap::from([(project.path(SPEC), loaded)]);
+            let expected = Refusal::SetupFile {
+                file: setup_file.clone(),
+                reason: Box::new(Refusal::NotAProjectModule),
+            };
+            let keys = project.keys_for(Some(&loads));
+            assert_eq!(keys[&TestFileId(0)], Err(expected));
+        }
+    }
+}
+
+#[test]
+fn a_module_that_neither_the_test_file_nor_its_setup_file_names_is_refused() {
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        (SETUP, "export {};"),
+        ("src/__mocks__/mutated.ts", "export const one = 3;"),
+    ]);
+    let loaded = [SPEC, "src/mutated.ts", SETUP, "src/__mocks__/mutated.ts"];
+    let key = key_with_setup_file(&project, &loaded);
+    assert_eq!(key, Err(Refusal::ImportOutsideGraph));
+}
+
+#[test]
+fn only_the_test_files_that_load_a_setup_file_depend_on_it() {
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        ("src/b.spec.ts", "import './mutated';"),
+        (SETUP, "import 'node:fs';"),
+    ]);
+    let loads = project.loads(
+        &[SETUP],
+        &[
+            (SPEC, &[SPEC, SETUP]),
+            ("src/b.spec.ts", &["src/b.spec.ts"]),
+        ],
+    );
+    let keys = project.keys_for(Some(&loads));
+    assert!(keys[&TestFileId(0)].is_err());
+    assert!(keys[&TestFileId(1)].is_ok());
+}
+
+#[test]
+fn a_global_setup_file_has_no_key() {
+    let project = Files::new(&[(SPEC, "import './mutated';")]);
+    let mut loads = project.loads(&[], &[(SPEC, &[SPEC])]);
+    assert!(project.keys_for(Some(&loads))[&TestFileId(0)].is_ok());
+    loads.has_global_setup = true;
+    let keys = project.keys_for(Some(&loads));
+    assert_eq!(keys[&TestFileId(0)], Err(Refusal::GlobalSetup));
+}
+
+#[test]
+fn the_key_tells_if_a_module_that_only_the_setup_file_loads_has_mutants() {
+    let project = Files::new(&[
+        (SPEC, "export {};"),
+        (SETUP, "import '../src/loaded';"),
+        ("src/loaded.ts", "export const loaded = 1 + 1;"),
+    ]);
+    let loads = project.loads(&[SETUP], &[(SPEC, &[SPEC, SETUP, "src/loaded.ts"])]);
+    let key = |mutated| {
+        project
+            .keys_with_mutants_in(mutated, Some(&loads))
+            .remove(&TestFileId(0))
+            .unwrap()
+            .unwrap()
+    };
+    assert_ne!(key("src/**"), key("src/mutated.ts"));
+}
+
+#[test]
+fn a_package_of_a_setup_file_brings_its_install_records() {
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        (SETUP, "import tool from 'tool'; tool;"),
+        ("test/node_modules/tool/index.js", "export default 1;"),
+    ]);
+    let key = || key_with_setup_file(&project, &[SPEC, "src/mutated.ts", SETUP]).unwrap();
+    let before = key();
+    project.write("test/node_modules/.package-lock.json", "2");
+    assert_ne!(key(), before);
 }
 
 #[test]

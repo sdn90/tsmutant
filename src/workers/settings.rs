@@ -39,7 +39,8 @@ pub struct StockSettings {
 
 #[derive(Clone, Debug)]
 pub struct StockLoads {
-    pub has_setup_files: bool,
+    pub setup_files: Vec<PathBuf>,
+    pub has_global_setup: bool,
     pub by_test_file: BTreeMap<PathBuf, LoadedModules>,
 }
 
@@ -48,7 +49,8 @@ pub struct StockLoads {
 struct StockSettingsFile {
     test_files: Vec<PathBuf>,
     imports: Vec<LoadedModules>,
-    has_setup_files: bool,
+    setup_files: Vec<PathBuf>,
+    has_global_setup: bool,
 }
 
 pub fn resolve_settings(
@@ -70,11 +72,13 @@ pub fn resolve_stock_settings(
     let StockSettingsFile {
         test_files,
         imports,
-        has_setup_files,
+        setup_files,
+        has_global_setup,
     } = read(output)?;
     Ok(StockSettings {
         loads: StockLoads {
-            has_setup_files,
+            setup_files,
+            has_global_setup,
             by_test_file: test_files.iter().cloned().zip(imports).collect(),
         },
         test_files,

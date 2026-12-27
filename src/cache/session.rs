@@ -53,7 +53,10 @@ impl<'r> ResultCache<'r> {
             store: RecordStore::new(directory),
             numbers: keys
                 .keys()
-                .map(|&file| (file, ClosureNumbers::new(inputs.closure(file), &ranges)))
+                .map(|&file| {
+                    let closure = inputs.closure_with_setup_files(file);
+                    (file, ClosureNumbers::new(&closure, &ranges))
+                })
                 .collect(),
             keys,
             inputs,

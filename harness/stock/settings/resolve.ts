@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import type { Vitest } from 'vitest/node';
@@ -15,7 +15,8 @@ import type { TestFileImports } from './imports.ts';
 interface StockSettings {
   readonly testFiles: readonly string[];
   readonly imports: readonly TestFileImports[];
-  readonly hasSetupFiles: boolean;
+  readonly setupFiles: readonly string[];
+  readonly hasGlobalSetup: boolean;
 }
 
 async function readSettings(
@@ -30,10 +31,13 @@ async function readSettings(
     const inProjects = projects.get(file)!.map((project) => importsOf.get(project)!.of(file));
     imports.push(joinImports(await Promise.all(inProjects)));
   }
-  const hasSetupFiles = vitest.projects.some(
-    ({ config }) => config.setupFiles.length > 0 || [config.globalSetup ?? []].flat().length > 0,
+  const setupFiles = vitest.projects
+    .flatMap(({ config }) => config.setupFiles)
+    .map((path) => (existsSync(path) ? realpathSync.native(path) : path));
+  const hasGlobalSetup = vitest.projects.some(
+    ({ config }) => [config.globalSetup ?? []].flat().length > 0,
   );
-  return { testFiles, imports, hasSetupFiles };
+  return { testFiles, imports, setupFiles: [...new Set(setupFiles)], hasGlobalSetup };
 }
 
 const [project, output, testFileList] = process.argv.slice(2);

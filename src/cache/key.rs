@@ -8,11 +8,12 @@ use crate::cache::digest::{Digest, FieldHasher};
 use crate::cache::inputs;
 use crate::cache::node_files::refuse_files_that_node_loads;
 use crate::cache::refusal::Refusal;
+use crate::cache::setup_files::{SetupFileResult, SetupFiles, read_setup_files};
 use crate::modules::build::ProjectBuild;
 use crate::modules::closure::ImportClosure;
 use crate::modules::graph::{GraphModule, ModuleContent, ModuleGraph};
 use crate::modules::javascript::UnusedImports;
-use crate::modules::manifest::{DependencyTarget, ModuleId, ModuleRecord};
+use crate::modules::manifest::{DependencyTarget, ModuleId};
 use crate::modules::project::{ProjectRoot, is_installed};
 use crate::suite::file::TestFileId;
 use crate::workers::settings::{LoadedModules, StockLoads};
@@ -48,7 +49,7 @@ const PROCESS_BUILTIN: &str = "process";
 pub type FileKeys = BTreeMap<TestFileId, Result<Digest, Refusal>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Surroundings {
+pub enum Surroundings {
     Modules,
     Environment,
     Project,
@@ -64,6 +65,7 @@ pub struct KeyInputs<'r> {
     program_and_settings: Result<Digest, Refusal>,
     modules: BTreeMap<&'r ModuleId, Digest>,
     packages: BTreeSet<&'r Path>,
+    setup_files: SetupFiles,
 }
 
 struct SharedDigests<'r> {
@@ -83,6 +85,18 @@ impl<'r> KeyInputs<'r> {
         files: BTreeSet<TestFileId>,
         stock: Option<StockLoads>,
     ) -> Self {
+        let modules = build
+            .manifest
+            .modules
+            .par_iter()
+            .map(|record| {
+                let module = &build.graph[&record.id];
+                let digest = module_digest(&record.id, module, record.mutants.is_some());
+                (&record.id, digest)
+            })
+            .collect();
+        let setup_paths = stock.as_ref().map_or(&[][..], |loads| &loads.setup_files);
+        let setup_files = read_setup_files(project, setup_paths, &modules);
         Self {
             project,
             build,
@@ -90,14 +104,10 @@ impl<'r> KeyInputs<'r> {
             outputs,
             files,
             program_and_settings: program_and_settings(settings, stock.as_ref()),
-            modules: build
-                .manifest
-                .modules
-                .par_iter()
-                .map(|record| (&record.id, module_digest(record, &build.graph)))
-                .collect(),
+            modules,
             packages: build.graph.values().flat_map(packages_of).collect(),
             stock,
+            setup_files,
         }
     }
 
@@ -124,7 +134,7 @@ impl<'r> KeyInputs<'r> {
             .collect()
     }
 
-    fn shared_digests(&self, needs_project_entries: bool) -> Result<SharedDigests<'r>, Refusal> {
+    fn shared_digests(&self, needs_project_entries: bool) -> Result<SharedDigests<'_>, Refusal> {
         refuse_files_that_node_loads(self.project.path(), env::vars_os())?;
         let common = FieldHasher::default()
             .add_digest(self.program_and_settings.clone()?)
@@ -141,9 +151,9 @@ impl<'r> KeyInputs<'r> {
             environment: inputs::environment_in_order(),
             project_entries,
             packages: self
-                .packages
-                .par_iter()
-                .map(|&package| (package, inputs::packages_visible_from(package)))
+                .all_packages()
+                .into_par_iter()
+                .map(|package| (package, inputs::packages_visible_from(package)))
                 .collect(),
         })
     }
@@ -152,7 +162,7 @@ impl<'r> KeyInputs<'r> {
         &self,
         file: TestFileId,
         surroundings: Surroundings,
-        shared: &SharedDigests<'r>,
+        shared: &SharedDigests<'_>,
     ) -> Result<Digest, Refusal> {
         let test_file = self.module_of(file).path();
         let mut key = FieldHasher::default();
@@ -171,46 +181,87 @@ impl<'r> KeyInputs<'r> {
                 .add_digest(shared.environment)
                 .add_digest(shared.project_entries.clone()?),
         };
-        for module in &self.closure(file).modules {
+        for module in &self.import_closure(file).modules {
             key.add_digest(self.modules[module]);
             for package in packages_of(&self.build.graph[module]) {
                 key.add_digest(shared.packages[package].clone()?);
+            }
+        }
+        for setup_file in self.setup_files_of(file) {
+            let setup_file = setup_file.as_ref().map_err(Refusal::clone)?;
+            key.add("setup file").add_digest(setup_file.modules);
+            for package in &setup_file.packages {
+                key.add_digest(shared.packages[package.as_path()].clone()?);
             }
         }
         Ok(key.finish())
     }
 
     fn surroundings_of(&self, file: TestFileId) -> Result<Surroundings, Refusal> {
-        let closure = self.closure(file);
-        let needed = surroundings(closure, &self.build.graph)?;
-        let Some(StockLoads {
-            has_setup_files,
-            by_test_file,
-        }) = &self.stock
-        else {
+        let needed = surroundings(self.import_closure(file), &self.build.graph)?;
+        let Some(stock) = &self.stock else {
             return Ok(needed);
         };
-        if *has_setup_files {
-            return Err(Refusal::SetupFiles);
+        if stock.has_global_setup {
+            return Err(Refusal::GlobalSetup);
         }
-        match by_test_file.get(self.module_of(file).path()) {
-            Some(LoadedModules::Modules { modules })
-                if modules
-                    .iter()
-                    .all(|module| closure.modules.contains(module)) =>
-            {
+        if let Some(refusal) = self.setup_files_of(file).find_map(|it| it.as_ref().err()) {
+            return Err(refusal.clone());
+        }
+        let closure = self.closure_with_setup_files(file);
+        match self.loaded_by_vitest(file) {
+            Some(modules) if modules.iter().all(|id| closure.modules.contains(id)) => {
                 Ok(Surroundings::Project)
             }
             _ => Err(Refusal::ImportOutsideGraph),
         }
     }
 
+    fn loaded_by_vitest(&self, file: TestFileId) -> Option<&[ModuleId]> {
+        let loads = self.stock.as_ref()?;
+        match loads.by_test_file.get(self.module_of(file).path())? {
+            LoadedModules::Modules { modules } => Some(modules),
+            LoadedModules::Unknown => None,
+        }
+    }
+
+    fn setup_files_of(&self, file: TestFileId) -> impl Iterator<Item = &SetupFileResult> {
+        let loaded = self.loaded_by_vitest(file);
+        self.setup_files
+            .iter()
+            .filter(move |(path, _)| {
+                loaded.is_none_or(|modules| modules.iter().any(|id| id.path() == path.as_path()))
+            })
+            .map(|(_, setup_file)| setup_file)
+    }
+
+    fn all_packages(&self) -> BTreeSet<&Path> {
+        let of_setup_files = self.setup_files.values().flatten();
+        of_setup_files
+            .flat_map(|setup_file| setup_file.packages.iter().map(PathBuf::as_path))
+            .chain(self.packages.iter().copied())
+            .collect()
+    }
+
     fn module_of(&self, file: TestFileId) -> &'r ModuleId {
         &self.build.manifest.test_files[file.0 as usize].module
     }
 
-    pub fn closure(&self, file: TestFileId) -> &'r ImportClosure {
+    fn import_closure(&self, file: TestFileId) -> &'r ImportClosure {
         &self.build.closures[self.module_of(file)]
+    }
+
+    pub fn closure_with_setup_files(&self, file: TestFileId) -> ImportClosure {
+        let test_file = self.import_closure(file);
+        let setup_files = self.setup_files_of(file).flatten();
+        ImportClosure {
+            modules: setup_files
+                .flat_map(|setup_file| &setup_file.closure.modules)
+                .chain(&test_file.modules)
+                .cloned()
+                .collect(),
+            has_unsupported_import: test_file.has_unsupported_import,
+        }
     }
 }
 
@@ -226,8 +277,7 @@ fn program_and_settings(settings: &Path, stock: Option<&StockLoads>) -> Result<D
         .finish())
 }
 
-fn module_digest(record: &ModuleRecord, graph: &ModuleGraph) -> Digest {
-    let module = &graph[&record.id];
+pub fn module_digest(id: &ModuleId, module: &GraphModule, is_mutated: bool) -> Digest {
     let unused_imports = match &module.content {
         ModuleContent::Script(script) => match script.unused_imports {
             UnusedImports::Keep => "keep",
@@ -235,23 +285,19 @@ fn module_digest(record: &ModuleRecord, graph: &ModuleGraph) -> Digest {
         },
         ModuleContent::Json => "json",
     };
-    let is_mutated = if record.mutants.is_some() {
-        "mutated"
-    } else {
-        "original"
-    };
+    let build = if is_mutated { "mutated" } else { "original" };
     let dependencies =
-        serde_json::to_vec(&record.dependencies).expect("a dependency has only text keys");
+        serde_json::to_vec(module.dependencies()).expect("a dependency has only text keys");
     FieldHasher::default()
-        .add(record.id.path().as_os_str().as_encoded_bytes())
+        .add(id.path().as_os_str().as_encoded_bytes())
         .add(&module.text)
         .add(unused_imports)
-        .add(is_mutated)
+        .add(build)
         .add(dependencies)
         .finish()
 }
 
-fn surroundings(closure: &ImportClosure, graph: &ModuleGraph) -> Result<Surroundings, Refusal> {
+pub fn surroundings(closure: &ImportClosure, graph: &ModuleGraph) -> Result<Surroundings, Refusal> {
     if closure.has_unsupported_import {
         return Err(Refusal::UnsupportedImport);
     }
@@ -297,7 +343,7 @@ fn surroundings(closure: &ImportClosure, graph: &ModuleGraph) -> Result<Surround
     })
 }
 
-fn packages_of(module: &GraphModule) -> impl Iterator<Item = &Path> {
+pub fn packages_of(module: &GraphModule) -> impl Iterator<Item = &Path> {
     module
         .dependencies()
         .iter()

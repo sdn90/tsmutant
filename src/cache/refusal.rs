@@ -20,8 +20,12 @@ pub enum Refusal {
     NoLockfile,
     #[error("{0} can make Node load a file that is not in the key")]
     NodeLoadsFile(String),
-    #[error("vitest runs setup files, which can read data outside the project modules")]
-    SetupFiles,
+    #[error("the setup file {} has no key: {reason}", file.display())]
+    SetupFile { file: PathBuf, reason: Box<Refusal> },
+    #[error("it is not a project module that tsmutant can read")]
+    NotAProjectModule,
+    #[error("vitest runs a global setup file, which can read data outside the project modules")]
+    GlobalSetup,
     #[error("vitest loads a module that the static imports do not name")]
     ImportOutsideGraph,
     #[error("cannot read {}", .0.display())]

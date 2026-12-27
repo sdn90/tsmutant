@@ -8,6 +8,7 @@ mod digest;
 mod inputs;
 mod node_files;
 mod record;
+mod setup_files;
 mod store;
 
 #[cfg(test)]
