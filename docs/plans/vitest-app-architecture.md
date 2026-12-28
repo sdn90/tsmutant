@@ -19,10 +19,10 @@ Direction: freeze the fast loop for pure Node unit tests (zero new Vite/Vitest p
 - `vmThreads`, `vmForks`, and Workers-runtime pools currently refuse caching because the observer cannot run inside them.
 - `observe/inputs.ts` does not observe native file reads inside third-party plugins, `util.inspect(process.env)`, or `$VAR` expansion inside `.env` files.
 
-## Track B — Pending
+## Track B — In Progress (`feat/track-b-vitest-engine`, base `3197611`)
 
-| Item | Status | Scope |
-| --- | --- | --- |
-| Single 3-mode build | Pending | Replace separate `baseline_build` and `mutant_build` with one build (`record ? helper : ternary`) so stock Vitest opens once per lane. |
-| Owned Vitest `fork()` worker & per-test snapshots | Pending | Move `fork()` onto an owned `PoolWorker` over a private per-process socket, forking before test `k` with null-branch (`active = 0`) control. Delete `harness/stock/pool/renewal/` and `silenceChildIpc()`. |
-| Multi-project `SpecId` | Pending | Key specs by `(path, project, pool, env, configDigest)` so `test.projects` workspaces run natively without collapsing projects. |
+| Item | Status | Commit | Scope |
+| --- | --- | --- | --- |
+| Single 3-mode build | Done | `79ebcfa` | Added O(N) `unified_build` (`record ? helper : ternary` with leaf shortcut and `evalBinary`/`evalTruth` for nested sites), late-activated `wholeIds` carrier support, single `files` output in `instrumented_source.rs`, and single `StockInstance` per `StockLane` across `baseline`/`evidence`/`evidenceBatch`/`visit`. Verified 0 violations across 43,223 behaviour-oracle evals, depth-30 nested binary, 237 loop-step mutants, 40/40 `stock::`/`cache::`/`cache_counterexamples::`, 35/35 `stock-plugin`/`visit-snapshot`, `saigon-racer` (`20 K / 8 S / 1 NC`), and `inventory-shopify` (`21 K / 4 T / 32 S`). |
+| Owned Vitest `fork()` worker & per-test snapshots | Pending | — | Move `fork()` onto an owned `PoolWorker` over a private per-process socket, forking before test `k` with null-branch (`active = 0`) control. Delete `harness/stock/pool/renewal/` and `silenceChildIpc()`. |
+| Multi-project `SpecId` | Pending | — | Key specs by `(path, project, pool, env, configDigest)` so `test.projects` workspaces run natively without collapsing projects. |
