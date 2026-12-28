@@ -24,7 +24,7 @@ use crate::changes::error::ChangesError;
 use crate::changes::git::changed_files;
 use crate::changes::lines::ChangedFiles;
 use crate::modules::build::{BuildOptions, ProjectBuild, build_project_with_options};
-use crate::modules::discovery::{find_auto_source_files, find_source_files};
+use crate::modules::discovery::{AutoSourceInputs, find_auto_source_files, find_source_files};
 use crate::modules::error::BuildError;
 use crate::modules::graph::ModuleGraph;
 use crate::modules::manifest::{Manifest, ModuleId, MutantRecord};
@@ -35,7 +35,7 @@ use crate::report::position::SourceLines;
 use crate::report::results::{MutantScope, PhaseTimes, RunResults};
 use crate::report::summary::{CacheUse, Summary};
 use crate::report::survivors::SurvivorReport;
-use crate::run::settings::{ResolvedSuite, RunSettings};
+use crate::run::settings::{ResolvedSuite, RoutePlan, RunSettings};
 use crate::run::suite::{MeasuredSuite, SuiteInputs};
 use crate::schedule::mutants::{RunTotals, run_mutants};
 use crate::schedule::trace::RunTrace;
@@ -43,6 +43,7 @@ use crate::verdict::{Coverage, IncompleteFiles};
 use crate::workers::error::WorkerError;
 use crate::workers::pool::WorkerPool;
 use crate::workers::run_loop::LoopChoice;
+use crate::workers::settings::{LoadedModules, StockLoads};
 
 #[derive(Debug, Error)]
 pub enum RunError {
@@ -123,6 +124,19 @@ impl FinishedRun {
     }
 }
 
+fn modules_loaded_by_vitest(loads: &StockLoads) -> Vec<PathBuf> {
+    loads
+        .by_test_file
+        .values()
+        .filter_map(|loaded| match loaded {
+            LoadedModules::Modules { modules } => Some(modules),
+            LoadedModules::Unknown => None,
+        })
+        .flatten()
+        .map(|module| module.path().to_owned())
+        .collect()
+}
+
 pub fn run_project(
     project: &ProjectRoot,
     request: &RunRequest<'_>,
@@ -159,14 +173,23 @@ pub fn run_project(
                     .as_ref()
                     .map(|files| files.paths().cloned().collect())
                     .unwrap_or_default();
+                let (setup_files, vitest_imports) = match &plan {
+                    RoutePlan::AllInStock { loads, .. } => {
+                        (&loads.setup_files, modules_loaded_by_vitest(loads))
+                    }
+                    RoutePlan::AllInFast | RoutePlan::ByFile { .. } => (&fast_setup_files, vec![]),
+                };
                 find_auto_source_files(
                     project,
-                    test_files,
-                    &fast_setup_files,
-                    coverage.include.as_deref(),
-                    &coverage.exclude,
-                    &changed,
-                    &aliases,
+                    AutoSourceInputs {
+                        test_files: &test_files,
+                        setup_files,
+                        coverage_include: coverage.include.as_deref(),
+                        coverage_exclude: &coverage.exclude,
+                        vitest_imports: &vitest_imports,
+                        changed_files: &changed,
+                        aliases: &aliases,
+                    },
                 )?
             }
         }

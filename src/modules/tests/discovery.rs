@@ -1,11 +1,13 @@
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobBuilder};
 use tempfile::TempDir;
 
-use crate::modules::discovery::{find_auto_source_files, find_source_files};
+use crate::modules::discovery::{
+    AutoSourceInputs, SourceFiles, find_auto_source_files, find_source_files,
+};
 use crate::modules::error::BuildError;
 use crate::modules::manifest::ModuleId;
 use crate::modules::project::ProjectRoot;
@@ -161,90 +163,216 @@ fn a_listed_test_file_has_its_name_on_disk_and_a_symlink_stays_a_file_of_its_own
     assert_eq!(mutated, [path("src/a.ts")]);
 }
 
-#[test]
-fn auto_discovery_uses_coverage_include_then_src_then_test_imports_without_helpers() {
-    let directory = TempDir::new().unwrap();
-    let write = |name: &str, body: &str| {
-        let path = directory.path().join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
-    };
-    write("Gruntfile.js", "module.exports = {};\n");
-    write("vitest.config.ts", "export default {};\n");
-    write("tests/helper.mjs", "export const render = () => 1;\n");
-    write(
-        "js-new/math.ts",
-        "export const add = (a: number, b: number) => a + b;\n",
-    );
-    write("js-new/new-file.ts", "export const x = 1;\n");
-    write(
-        "js-new/math.test.ts",
-        "import { add } from './math.ts';\nimport { render } from '../tests/helper.mjs';\nexport const ok = add(render(), 2);\n",
-    );
-    let root = ProjectRoot::open(directory.path()).unwrap();
-    let test_file = root.path().join("js-new/math.test.ts");
-    let relative = |found: &crate::modules::discovery::SourceFiles| -> Vec<String> {
+struct AutoProject {
+    _directory: TempDir,
+    root: ProjectRoot,
+}
+
+impl AutoProject {
+    fn with(files: &[(&str, &str)]) -> Self {
+        let names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
+        let (directory, root) = project_with(&names);
+        for (name, text) in files {
+            fs::write(root.path().join(name), text).unwrap();
+        }
+        Self {
+            _directory: directory,
+            root,
+        }
+    }
+
+    fn paths(&self, names: &[&str]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .map(|name| self.root.path().join(name))
+            .collect()
+    }
+
+    fn mutated(&self, inputs: AutoSourceInputs<'_>) -> Vec<String> {
+        self.names(&find_auto_source_files(&self.root, inputs).unwrap())
+    }
+
+    fn names(&self, found: &SourceFiles) -> Vec<String> {
         found
             .mutated
             .keys()
-            .map(|id| {
-                id.path()
-                    .strip_prefix(root.path())
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_owned()
-            })
+            .map(|id| id.path().strip_prefix(self.root.path()).unwrap())
+            .map(|inside| inside.to_str().unwrap().to_owned())
             .collect()
+    }
+}
+
+#[test]
+fn auto_discovery_uses_coverage_include_before_test_imports_and_changed_files() {
+    let project = AutoProject::with(&[
+        ("Gruntfile.js", "module.exports = {};"),
+        ("vitest.config.ts", "export default {};"),
+        ("tests/helper.mjs", "export const render = () => 1;"),
+        ("js-new/math.ts", "export const one = 1;"),
+        ("js-new/new-file.ts", "export const x = 1;"),
+        (
+            "js-new/math.test.ts",
+            "import './math.ts'; import '../tests/helper.mjs';",
+        ),
+    ]);
+    let from_imports = AutoSourceInputs {
+        test_files: &project.paths(&["js-new/math.test.ts"]),
+        ..AutoSourceInputs::default()
     };
+    assert_eq!(project.mutated(from_imports), ["js-new/math.ts"]);
 
-    let from_imports =
-        find_auto_source_files(&root, vec![test_file.clone()], &[], None, &[], &[], &[]).unwrap();
-    assert_eq!(relative(&from_imports), ["js-new/math.ts"]);
-
-    let extra = vec![root.path().join("js-new/new-file.ts")];
-    let with_extra =
-        find_auto_source_files(&root, vec![test_file.clone()], &[], None, &[], &extra, &[]).unwrap();
+    let with_changes = AutoSourceInputs {
+        changed_files: &project.paths(&["js-new/new-file.ts"]),
+        ..from_imports
+    };
     assert_eq!(
-        relative(&with_extra),
+        project.mutated(with_changes),
         ["js-new/math.ts", "js-new/new-file.ts"]
     );
 
-    let include = vec!["js-new/**/*.ts".into()];
-    let exclude = vec!["js-new/new-file.ts".into()];
-    let from_coverage =
-        find_auto_source_files(&root, vec![test_file], &[], Some(&include), &exclude, &[], &[])
-            .unwrap();
-    assert_eq!(relative(&from_coverage), ["js-new/math.ts"]);
+    let from_coverage = AutoSourceInputs {
+        coverage_include: Some(&["js-new/**/*.ts".into()]),
+        coverage_exclude: &["js-new/math.ts".into()],
+        ..from_imports
+    };
+    assert_eq!(project.mutated(from_coverage), ["js-new/new-file.ts"]);
+}
+
+#[test]
+fn auto_discovery_adds_the_imports_of_tests_to_the_files_below_src() {
+    let project = AutoProject::with(&[
+        ("src/App.tsx", "export const App = () => null;"),
+        ("server/domain.ts", "import '../shared/types';"),
+        ("server/domain.test.ts", "import './domain';"),
+        ("server/unused.ts", "export {};"),
+        ("shared/types.ts", "export const kinds = [];"),
+    ]);
+    let inputs = AutoSourceInputs {
+        test_files: &project.paths(&["server/domain.test.ts"]),
+        ..AutoSourceInputs::default()
+    };
+    assert_eq!(
+        project.mutated(inputs),
+        ["server/domain.ts", "shared/types.ts", "src/App.tsx"]
+    );
+}
+
+#[test]
+fn auto_discovery_accepts_project_scripts_that_only_vite_can_resolve() {
+    let project = AutoProject::with(&[
+        ("a.test.ts", "import 'virtual:math';"),
+        ("lib/math.ts", "export const one = 1;"),
+        ("lib/data.json", "{}"),
+        ("lib/style.css", ""),
+        ("node_modules/dep/index.js", "export {};"),
+    ]);
+    let test_files = project.paths(&["a.test.ts"]);
+    let mut vitest_imports = project.paths(&[
+        "a.test.ts",
+        "lib/data.json",
+        "lib/math.ts",
+        "lib/style.css",
+        "node_modules/dep/index.js",
+    ]);
+    vitest_imports.push("/outside/of/the/project.ts".into());
+    let without_vite = AutoSourceInputs {
+        test_files: &test_files,
+        ..AutoSourceInputs::default()
+    };
+    assert!(matches!(
+        find_auto_source_files(&project.root, without_vite),
+        Err(BuildError::NothingToMutateAuto)
+    ));
+    let with_vite = AutoSourceInputs {
+        vitest_imports: &vitest_imports,
+        ..without_vite
+    };
+    assert_eq!(project.mutated(with_vite), ["lib/math.ts"]);
+}
+
+#[test]
+fn coverage_exclude_applies_to_each_source_of_auto_discovery() {
+    let project = AutoProject::with(&[
+        ("a.test.ts", "import './lib/kept'; import './lib/a.gen';"),
+        ("lib/kept.ts", "export {};"),
+        ("lib/a.gen.ts", "export {};"),
+        ("lib/b.gen.ts", "export {};"),
+        ("lib/c.gen.ts", "export {};"),
+        ("src/d.gen.ts", "export {};"),
+    ]);
+    let inputs = AutoSourceInputs {
+        test_files: &project.paths(&["a.test.ts"]),
+        vitest_imports: &project.paths(&["lib/b.gen.ts"]),
+        changed_files: &project.paths(&["lib/c.gen.ts"]),
+        ..AutoSourceInputs::default()
+    };
+    assert_eq!(
+        project.mutated(inputs),
+        [
+            "lib/a.gen.ts",
+            "lib/b.gen.ts",
+            "lib/c.gen.ts",
+            "lib/kept.ts",
+            "src/d.gen.ts"
+        ]
+    );
+    let excluding = AutoSourceInputs {
+        coverage_exclude: &["**/*.gen.?(m)ts".into()],
+        ..inputs
+    };
+    assert_eq!(project.mutated(excluding), ["lib/kept.ts"]);
+}
+
+#[test]
+fn auto_discovery_leaves_out_helpers_from_each_source() {
+    let helpers = [
+        "lib/__fixtures__/user.ts",
+        "lib/app.config.ts",
+        "lib/setup.ts",
+        "src/__mocks__/api.ts",
+        "src/other.spec.ts",
+        "src/setup.ts",
+        "src/tests/render.ts",
+    ];
+    let files: Vec<_> = [
+        (
+            "a.test.ts",
+            "import './src/app'; import './src/tests/render'; import './lib/setup';",
+        ),
+        ("src/app.ts", "export {};"),
+    ]
+    .into_iter()
+    .chain(helpers.map(|name| (name, "export {};")))
+    .collect();
+    let project = AutoProject::with(&files);
+    let inputs = AutoSourceInputs {
+        test_files: &project.paths(&["a.test.ts"]),
+        setup_files: &project.paths(&["lib/setup.ts", "src/setup.ts"]),
+        vitest_imports: &project.paths(&helpers),
+        changed_files: &project.paths(&helpers),
+        ..AutoSourceInputs::default()
+    };
+    assert_eq!(project.mutated(inputs), ["src/app.ts"]);
 }
 
 #[test]
 fn a_setup_file_is_mutated_only_when_a_pattern_names_it() {
-    let directory = TempDir::new().unwrap();
-    let write = |name: &str, body: &str| fs::write(directory.path().join(name), body).unwrap();
-    write("math.ts", "export const one = 1;\n");
-    write("setup.ts", "export const ready = true;\n");
-    write("math.test.ts", "import './math';\nimport './setup';\n");
-    let root = ProjectRoot::open(directory.path()).unwrap();
-    let path = |name: &str| root.path().join(name);
-    let id = |name: &str| ModuleId::from_path(&path(name)).unwrap();
-    let setup_files = [path("setup.ts")];
-    let mutated = |include: Option<&[String]>| -> Vec<_> {
-        find_auto_source_files(
-            &root,
-            vec![path("math.test.ts")],
-            &setup_files,
-            include,
-            &[],
-            &setup_files,
-            &[],
-        )
-        .unwrap()
-        .mutated
-        .into_keys()
-        .collect()
+    let project = AutoProject::with(&[
+        ("math.ts", "export const one = 1;"),
+        ("setup.ts", "export const ready = true;"),
+        ("math.test.ts", "import './math'; import './setup';"),
+    ]);
+    let setup_files = project.paths(&["setup.ts"]);
+    let inputs = AutoSourceInputs {
+        test_files: &project.paths(&["math.test.ts"]),
+        setup_files: &setup_files,
+        changed_files: &setup_files,
+        ..AutoSourceInputs::default()
     };
-    assert_eq!(mutated(None), [id("math.ts")]);
-    let include = ["*.ts".to_owned()];
-    assert_eq!(mutated(Some(&include)), [id("math.ts"), id("setup.ts")]);
+    assert_eq!(project.mutated(inputs), ["math.ts"]);
+    let named = AutoSourceInputs {
+        coverage_include: Some(&["*.ts".into()]),
+        ..inputs
+    };
+    assert_eq!(project.mutated(named), ["math.ts", "setup.ts"]);
 }

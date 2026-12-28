@@ -7,7 +7,7 @@ use oxc::span::SourceType;
 
 use crate::modules::error::BuildError;
 use crate::modules::format::ModuleFormat;
-use crate::modules::graph::{ModuleContent, load_graph_with_aliases};
+use crate::modules::graph::load_graph_with_aliases;
 use crate::modules::manifest::ModuleId;
 use crate::modules::project::{DEPENDENCY_DIRECTORY, ProjectRoot};
 use crate::modules::resolve::ModuleAlias;
@@ -106,65 +106,60 @@ pub fn find_source_files(
     Ok(found)
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct AutoSourceInputs<'a> {
+    pub test_files: &'a [PathBuf],
+    pub setup_files: &'a [PathBuf],
+    pub coverage_include: Option<&'a [String]>,
+    pub coverage_exclude: &'a [String],
+    pub vitest_imports: &'a [PathBuf],
+    pub changed_files: &'a [PathBuf],
+    pub aliases: &'a [ModuleAlias],
+}
+
 pub fn find_auto_source_files(
     root: &ProjectRoot,
-    test_files: Vec<PathBuf>,
-    setup_files: &[PathBuf],
-    coverage_include: Option<&[String]>,
-    coverage_exclude: &[String],
-    extra_files: &[PathBuf],
-    aliases: &[ModuleAlias],
+    inputs: AutoSourceInputs<'_>,
 ) -> Result<SourceFiles, BuildError> {
-    if let Some(patterns) = coverage_include {
-        let include: Vec<Glob> = patterns
-            .iter()
-            .filter_map(|pattern| parse_vitest_glob(pattern))
-            .collect();
-        if !include.is_empty() {
-            match find_source_files(root, &include, None) {
-                Ok(found) => {
-                    let exclude: Vec<Glob> = coverage_exclude
-                        .iter()
-                        .filter_map(|pattern| parse_vitest_glob(pattern))
-                        .collect();
-                    let exclude_set = glob_set(&exclude);
-                    let mut sources = found.with_test_files(test_files.clone())?;
-                    sources.mutated.retain(|id, _| {
-                        let inside = id.path().strip_prefix(root.path()).unwrap_or(id.path());
-                        !exclude_set.is_match(inside)
-                    });
-                    if !sources.mutated.is_empty() {
-                        return Ok(sources);
-                    }
-                }
-                Err(BuildError::NothingToMutate(_)) => {}
-                Err(error) => return Err(error),
-            }
+    let inside = |file: &Path| file.strip_prefix(root.path()).unwrap_or(file).to_owned();
+    let coverage_exclude = glob_set(&parse_vitest_globs(inputs.coverage_exclude));
+    let include = parse_vitest_globs(inputs.coverage_include.unwrap_or_default());
+    if !include.is_empty() {
+        let mut sources = find_source_files_or_none(root, &include)?
+            .with_test_files(inputs.test_files.to_vec())?;
+        sources
+            .mutated
+            .retain(|id, _| !coverage_exclude.is_match(inside(id.path())));
+        if !sources.mutated.is_empty() {
+            return Ok(sources);
         }
     }
 
+    let mut sources = SourceFiles::default().with_test_files(inputs.test_files.to_vec())?;
+    let graph = load_graph_with_aliases(root, &sources, inputs.aliases)?;
     let default_glob = GlobBuilder::new(DEFAULT_AUTO_MUTATE)
         .literal_separator(true)
         .build()
         .expect("default mutate glob is valid");
-    match find_source_files(root, &[default_glob], None) {
-        Ok(found) => {
-            let sources = found.with_test_files(test_files.clone())?;
-            if !sources.mutated.is_empty() {
-                return Ok(sources);
-            }
-        }
-        Err(BuildError::NothingToMutate(_)) => {}
-        Err(error) => return Err(error),
-    }
+    let below_src = find_source_files_or_none(root, &[default_glob])?.mutated;
+    let candidates: BTreeSet<&Path> = inputs
+        .vitest_imports
+        .iter()
+        .chain(inputs.changed_files)
+        .map(PathBuf::as_path)
+        .chain(graph.keys().chain(below_src.keys()).map(ModuleId::path))
+        .collect();
 
     let test_matcher = test_file_matcher();
     let config_matcher = config_file_matcher();
     let is_excluded_helper = |file: &Path| {
-        let inside = file.strip_prefix(root.path()).unwrap_or(file);
-        setup_files.iter().any(|setup_file| setup_file == file)
-            || test_matcher.is_match(inside)
-            || config_matcher.is_match(inside)
+        let inside = inside(file);
+        inputs
+            .setup_files
+            .iter()
+            .any(|setup_file| setup_file == file)
+            || test_matcher.is_match(&inside)
+            || config_matcher.is_match(&inside)
             || inside.components().any(|component| {
                 component
                     .as_os_str()
@@ -172,29 +167,17 @@ pub fn find_auto_source_files(
                     .is_some_and(|name| TEST_HELPER_DIRECTORIES.contains(&name))
             })
     };
-    let mut sources = SourceFiles::default().with_test_files(test_files)?;
-
-    for file in extra_files {
-        if !root.owns(file) || is_excluded_helper(file) {
+    for file in candidates {
+        if !root.owns(file) || is_excluded_helper(file) || coverage_exclude.is_match(inside(file)) {
             continue;
         }
         let Some(ModuleFormat::Script(source_type)) = ModuleFormat::of(file) else {
             continue;
         };
         let id =
-            ModuleId::from_path(file).ok_or_else(|| BuildError::PathEncoding(file.clone()))?;
+            ModuleId::from_path(file).ok_or_else(|| BuildError::PathEncoding(file.to_owned()))?;
         if !sources.tests.contains(&id) {
             sources.mutated.insert(id, source_type);
-        }
-    }
-
-    let graph = load_graph_with_aliases(root, &sources, aliases)?;
-    for (id, module) in &graph {
-        if sources.tests.contains(id) || is_excluded_helper(id.path()) {
-            continue;
-        }
-        if let ModuleContent::Script(script) = &module.content {
-            sources.mutated.insert(id.clone(), script.source_type);
         }
     }
 
@@ -202,6 +185,23 @@ pub fn find_auto_source_files(
         return Err(BuildError::NothingToMutateAuto);
     }
     Ok(sources)
+}
+
+fn find_source_files_or_none(
+    root: &ProjectRoot,
+    mutate: &[Glob],
+) -> Result<SourceFiles, BuildError> {
+    match find_source_files(root, mutate, None) {
+        Err(BuildError::NothingToMutate(_)) => Ok(SourceFiles::default()),
+        found => found,
+    }
+}
+
+fn parse_vitest_globs(patterns: &[String]) -> Vec<Glob> {
+    patterns
+        .iter()
+        .filter_map(|pattern| parse_vitest_glob(pattern))
+        .collect()
 }
 
 fn config_file_matcher() -> GlobMatcher {

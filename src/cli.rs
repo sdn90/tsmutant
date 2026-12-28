@@ -111,7 +111,7 @@ struct RunArguments {
         value_name = "GLOB",
         value_parser = parse_glob,
         help_heading = "Selection",
-        help = "Source files to mutate, relative to the project [default: src/** or test imports]"
+        help = "Source files to mutate, relative to the project [default: modules that Vitest tests import, and src/**]"
     )]
     mutate: Vec<Glob>,
     #[arg(

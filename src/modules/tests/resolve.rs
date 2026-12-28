@@ -2,7 +2,7 @@ use std::fs;
 
 use tempfile::TempDir;
 
-use crate::modules::discovery::{SourceFiles, find_auto_source_files};
+use crate::modules::discovery::{AutoSourceInputs, SourceFiles, find_auto_source_files};
 use crate::modules::graph::load_graph_with_aliases;
 use crate::modules::manifest::{Dependency, DependencyTarget, ModuleId};
 use crate::modules::project::ProjectRoot;
@@ -161,12 +161,11 @@ fn auto_discovery_follows_an_aliased_import() {
     let test_file = project.root.path().join("a.spec.ts");
     let found = find_auto_source_files(
         &project.root,
-        vec![test_file],
-        &[],
-        None,
-        &[],
-        &[],
-        &project.aliases(&[("@", "lib")]),
+        AutoSourceInputs {
+            test_files: &[test_file],
+            aliases: &project.aliases(&[("@", "lib")]),
+            ..AutoSourceInputs::default()
+        },
     )
     .unwrap();
     assert_eq!(

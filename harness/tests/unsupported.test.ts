@@ -163,6 +163,39 @@ test('the settings name what sends the project or one file to stock vitest', asy
   deepEqual(fileRefusals, { [join(root, 'page.test.ts')]: 'test environment jsdom' });
 });
 
+test('vitest 5 without the files that the fast loop loads goes to stock vitest', async (context) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tsmutant-vitest5-')));
+  context.after(() => rmSync(root, { recursive: true }));
+  const installed = realpathSync(join(import.meta.dirname, '../node_modules/vitest'));
+  const dist = join(root, 'node_modules/vitest/dist');
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(join(root, 'package.json'), '{ "type": "module" }');
+  writeFileSync(join(dist, '../package.json'), '{ "type": "module", "version": "5.0.0" }');
+  symlinkSync(join(installed, '../tinyglobby'), join(root, 'node_modules/tinyglobby'));
+  writeFileSync(
+    join(dist, 'node.js'),
+    `export * from ${JSON.stringify(join(installed, 'dist/node.js'))};
+    export const version = '5.0.0';`,
+  );
+  const refusalWith = async (files: readonly string[]) => {
+    for (const file of files) writeFileSync(join(dist, file), '');
+    const { projectRefusal, unsupported } = await resolveProjectSettings(root);
+    for (const file of files) rmSync(join(dist, file));
+    return { projectRefusal, unsupported };
+  };
+  const refused = {
+    projectRefusal: 'project setting: vitest 5 internal layout',
+    unsupported: ['project setting: vitest 5 internal layout'],
+  };
+
+  deepEqual(await refusalWith(['browser.js', 'runtime.js']), {
+    projectRefusal: null,
+    unsupported: [],
+  });
+  deepEqual(await refusalWith(['runtime.js']), refused);
+  deepEqual(await refusalWith(['browser.js']), refused);
+});
+
 test('a snapshot that does not match fails, and no snapshot file is written', async (context) => {
   const { client, root } = await startFixture(context, {
     'inline.spec.ts': specModule(`

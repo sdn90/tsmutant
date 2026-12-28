@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { UserConfig } from 'vite';
@@ -58,14 +58,22 @@ function projectSetupFiles(root: string, listed: readonly string[]): readonly st
   return setupFiles.length === listed.length ? setupFiles : undefined;
 }
 
+const vitest5InternalFiles = ['browser.js', 'runtime.js'];
+
+const hasFastLoopLayout = (directory: string, version: string): boolean =>
+  Number.parseInt(version, 10) !== 5 ||
+  vitest5InternalFiles.every((file) => existsSync(join(directory, 'dist', file)));
+
 function unsupportedSettings(
   config: VitestConfig,
   unsupportedDefines: readonly string[],
+  directory: string,
   version: string,
   setupFiles: readonly string[] | undefined,
 ): string[] {
   const requirements: readonly (readonly [string, boolean])[] = [
     [`vitest ${version}`, supportedMajorVersions.has(Number.parseInt(version, 10))],
+    ['vitest 5 internal layout', hasFastLoopLayout(directory, version)],
     ['setupFiles', setupFiles !== undefined],
     ['globalSetup', isEmpty(config.globalSetup)],
     ['runner', config.runner === undefined],
@@ -190,6 +198,7 @@ export async function resolveProjectSettings(root: string): Promise<ResolvedProj
   const unsupported = unsupportedSettings(
     config,
     defines.unsupported,
+    directory,
     vitestNode.version,
     setupFiles,
   );

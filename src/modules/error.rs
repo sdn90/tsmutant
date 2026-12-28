@@ -17,7 +17,7 @@ pub enum BuildError {
     #[error("no source file matches {0}")]
     NothingToMutate(String),
     #[error(
-        "no source files found (tried src/** and modules imported by Vitest test files). Pass --mutate <glob> or set \"mutate\" in tsmutant.json"
+        "no source files found (tried modules imported by Vitest test files and src/**). Pass --mutate <glob> or set \"mutate\" in tsmutant.json"
     )]
     NothingToMutateAuto,
     #[error("{} is not empty and is not an tsmutant build directory", .0.display())]
