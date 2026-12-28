@@ -54,6 +54,8 @@ pub struct CompletedRun {
     pub outside_tests: Reach,
     pub reached_mutants: usize,
     pub processor_use: ProcessorUse,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unrepeatable_tests: BTreeSet<TestName>,
     skipped: BTreeSet<TestName>,
     concurrent_groups: Vec<Vec<TestName>>,
     outside_wall: Duration,
@@ -124,6 +126,7 @@ impl CompletedRun {
                 cpu: milliseconds(reply.cpu_ms),
                 idle: milliseconds(reply.idle_ms),
             },
+            unrepeatable_tests: BTreeSet::new(),
             skipped,
             concurrent_groups,
             outside_wall,
@@ -187,16 +190,19 @@ impl CompletedRun {
             })
     }
 
-    pub fn behaves_like(&self, other: &Self) -> bool {
+    pub fn has_same_structure_as(&self, other: &Self) -> bool {
         self.outside_tests.is_same_path_as(&other.outside_tests)
             && self.skipped == other.skipped
             && self.concurrent_groups == other.concurrent_groups
-            && self.tests.len() == other.tests.len()
-            && self.tests.iter().zip(&other.tests).all(
-                |((name, test), (other_name, other_test))| {
-                    name == other_name && test.reach.is_same_path_as(&other_test.reach)
-                },
-            )
+            && self.tests.keys().eq(other.tests.keys())
+    }
+
+    pub fn unrepeatable_tests_against(&self, other: &Self) -> BTreeSet<TestName> {
+        self.tests
+            .iter()
+            .filter(|(name, test)| !test.reach.is_same_path_as(&other.tests[*name].reach))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     pub fn renumbered(self, number: impl Fn(MutantId) -> Option<MutantId>) -> Option<Self> {
@@ -224,6 +230,7 @@ impl CompletedRun {
                 test.reach.widen_to(&same.reach);
             }
         }
+        self.reached_mutants = self.reached().len();
         self
     }
 }

@@ -30,17 +30,25 @@ impl MeasuredFile {
         if let Some(reason) = unrepeatable_failure {
             return Err(reason);
         }
-        Ok(if first.behaves_like(second) {
-            Self::Repeatable(first.widened_to(second))
-        } else {
-            Self::Unrepeatable {
-                cost: first.cost().largest(second.cost()),
-                processor_use: first.processor_use,
-                time_sensitivity: first.time_sensitivity().join(second.time_sensitivity()),
-                tests: first.tests.into_keys().collect(),
-                known_failures: first.known_failures,
+        if first.has_same_structure_as(second) {
+            let unrepeatable_tests = first.unrepeatable_tests_against(second);
+            if first.tests.is_empty() || unrepeatable_tests.len() < first.tests.len() {
+                let mut widened = first.widened_to(second);
+                widened.unrepeatable_tests = unrepeatable_tests;
+                return Ok(Self::Repeatable(widened));
             }
+        }
+        Ok(Self::Unrepeatable {
+            cost: first.cost().largest(second.cost()),
+            processor_use: first.processor_use,
+            time_sensitivity: first.time_sensitivity().join(second.time_sensitivity()),
+            tests: first.tests.into_keys().collect(),
+            known_failures: first.known_failures,
         })
+    }
+
+    pub fn is_fully_repeatable(&self) -> bool {
+        matches!(self, Self::Repeatable(run) if run.unrepeatable_tests.is_empty())
     }
 
     pub fn known_failures(&self) -> &KnownFailures {
@@ -112,6 +120,7 @@ impl MeasuredFile {
         match self {
             Self::Repeatable(run) => {
                 run.known_failures.is_empty()
+                    && run.unrepeatable_tests.is_empty()
                     && !run.has_concurrent_groups()
                     && !run.outside_tests.reached.contains(&mutant.0)
             }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::baseline::file::{Baseline, MeasuredFile};
+use crate::baseline::file::Baseline;
 use crate::baseline::imports::{
     MutantsInImports, files_with_unnamed_imports, mutants_in_imports, mutants_in_loaded_modules,
 };
@@ -279,7 +279,7 @@ impl MeasuredSuite<'_> {
             .filter(|(file, measured)| {
                 !refused_files.contains(file)
                     && !self.baseline.interrupted.contains(file)
-                    && matches!(measured, MeasuredFile::Unrepeatable { .. })
+                    && !measured.is_fully_repeatable()
             })
             .count();
         CacheUse {

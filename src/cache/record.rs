@@ -32,7 +32,9 @@ impl RecordedBaseline {
             return None;
         }
         match (baseline.measured.get(&file), baseline.excluded.get(&file)) {
-            (Some(MeasuredFile::Repeatable(run)), None) if run.known_failures.is_empty() => {
+            (Some(MeasuredFile::Repeatable(run)), None)
+                if run.known_failures.is_empty() && run.unrepeatable_tests.is_empty() =>
+            {
                 Some(Self::Repeatable(Box::new(run.clone())))
             }
             (None, Some(ExclusionReason::Unsupported(reason))) => {
@@ -114,4 +116,38 @@ fn numbered_in_project(
         .into_iter()
         .map(|(number, outcome)| Some((numbers.in_project(MutantId(number))?, outcome)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::baseline::tests::{passed, run_of};
+
+    #[test]
+    fn a_file_with_an_unrepeatable_test_has_no_record() {
+        let nothing = json!({
+            "reached": [], "differing": [], "steps": 0, "evaluations": 0, "timers": 0,
+            "isTimeSensitive": false,
+        });
+        let run = |random: &[u32]| {
+            let tests = [
+                passed("random", random, random),
+                passed("steady", &[1], &[1]),
+            ];
+            run_of(&tests, &nothing)
+        };
+        let is_recorded = |second: &CompletedRun| {
+            let file = TestFileId(0);
+            let measured = MeasuredFile::from_two_runs(run(&[1]), second).unwrap();
+            let baseline = Baseline {
+                measured: BTreeMap::from([(file, measured)]),
+                ..Baseline::default()
+            };
+            RecordedBaseline::of(file, &baseline).is_some()
+        };
+        assert!(is_recorded(&run(&[1])));
+        assert!(!is_recorded(&run(&[2])));
+    }
 }

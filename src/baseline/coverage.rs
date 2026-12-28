@@ -10,7 +10,7 @@ use crate::verdict::{Coverage, CoveringSet, IncompleteFiles, NeededFiles};
 
 #[derive(Default)]
 struct ReachInFile {
-    tests: Vec<TestName>,
+    tests: BTreeSet<TestName>,
     is_reached_outside_tests: bool,
     differs: bool,
 }
@@ -64,7 +64,15 @@ pub fn coverage_by_mutant(
     for (&file, measurement) in measured {
         match measurement {
             MeasuredFile::Repeatable(run) => {
-                for (mutant, reach) in reach_in_file(run) {
+                let mut reaches_in_file = reach_in_file(run);
+                if !run.unrepeatable_tests.is_empty() {
+                    for mutant in imported_mutants(imports, file) {
+                        let reach = reaches_in_file.entry(mutant).or_default();
+                        reach.differs = true;
+                        reach.tests.extend(run.unrepeatable_tests.iter().cloned());
+                    }
+                }
+                for (mutant, reach) in reaches_in_file {
                     let total = reaches.entry(mutant).or_default();
                     total.is_reached = true;
                     if reach.differs {
@@ -110,7 +118,7 @@ fn reach_in_file(run: &CompletedRun) -> BTreeMap<MutantId, ReachInFile> {
     for (name, test) in &run.tests {
         for &mutant in &test.reach.reached {
             let reach = reaches.entry(MutantId(mutant)).or_default();
-            reach.tests.push(name.clone());
+            reach.tests.insert(name.clone());
         }
         for &mutant in &test.reach.deferred {
             reaches.entry(MutantId(mutant)).or_default();
@@ -155,7 +163,7 @@ impl ReachInFile {
         if self.is_reached_outside_tests || self.tests.len() == run.tests.len() {
             CoveringSet::Whole
         } else {
-            CoveringSet::Subset(self.tests)
+            CoveringSet::Subset(self.tests.into_iter().collect())
         }
     }
 }

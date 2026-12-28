@@ -272,6 +272,16 @@ impl Reach {
     }
 
     pub fn widen_to(&mut self, other: &Self) {
+        for (mutants, others) in [
+            (&mut self.reached, &other.reached),
+            (&mut self.differing, &other.differing),
+            (&mut self.deferred, &other.deferred),
+        ] {
+            mutants.extend_from_slice(others);
+            mutants.sort_unstable();
+            mutants.dedup();
+        }
+        self.steps = self.steps.max(other.steps);
         self.evaluations = self.evaluations.max(other.evaluations);
         self.timers = self.timers.max(other.timers);
         self.is_time_sensitive |= other.is_time_sensitive;

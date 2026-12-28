@@ -13,7 +13,7 @@ use crate::modules::manifest::{Manifest, MutantRange};
 use crate::mutants::id::MutantId;
 use crate::suite::file::TestFileId;
 use crate::verdict::{Coverage, CoveringSet, NeededFiles};
-use crate::workers::protocol::BaselineReply;
+use crate::workers::protocol::{BaselineReply, Reach};
 
 const FIRST: TestFileId = TestFileId(0);
 const SECOND: TestFileId = TestFileId(1);
@@ -280,7 +280,7 @@ fn two_runs_with_other_paths_and_the_same_failures_keep_the_known_failures() {
         run_of(&tests, &outside(&[], &[]))
     };
     let measured = MeasuredFile::from_two_runs(run(&[1]), &run(&[])).unwrap();
-    assert!(matches!(measured, MeasuredFile::Unrepeatable { .. }));
+    assert!(!measured.is_fully_repeatable());
     assert!(measured.known_failures().keys().eq([&"a".into()]));
 }
 
@@ -379,8 +379,7 @@ fn work_that_is_time_sensitive_in_one_of_two_runs_makes_its_failures_suspect() {
         for steps_of_second in [0, 1] {
             let second = run(second, steps_of_second);
             let file = MeasuredFile::from_two_runs(run(first, 0), &second).unwrap();
-            let is_repeatable = matches!(file, MeasuredFile::Repeatable(_));
-            assert_eq!(is_repeatable, steps_of_second == 0);
+            assert_eq!(file.is_fully_repeatable(), steps_of_second == 0);
             assert_eq!(file.time_sensitivity(), expected);
         }
     }
@@ -418,4 +417,136 @@ fn load_observed_and_reaching_only_helpers_transform_coverage() {
         needed([(FIRST, CoveringSet::ReachingOnly(vec!["a".into()]))])
     );
     assert_eq!(cov[&mutant(2)], needed([(FIRST, CoveringSet::Whole)]));
+}
+
+fn imports_of_first(count: u32) -> MutantsInImports {
+    BTreeMap::from([(
+        FIRST,
+        vec![MutantRange {
+            first: NonZeroU32::MIN,
+            count: NonZeroU32::new(count).unwrap(),
+        }],
+    )])
+}
+
+fn random_test_among_two_steady_tests() -> MeasuredFile {
+    let run = |random: &[u32]| {
+        run_of(
+            &[
+                passed("a", &[1, 5], &[1]),
+                passed("m-random", random, random),
+                passed("z", &[2], &[2]),
+            ],
+            &outside(&[4], &[4]),
+        )
+    };
+    MeasuredFile::from_two_runs(run(&[1]), &run(&[2, 3])).unwrap()
+}
+
+#[test]
+fn an_unrepeatable_test_joins_the_covering_set_of_each_imported_mutant() {
+    let file = random_test_among_two_steady_tests();
+    assert_eq!(
+        coverage(7, &imports_of_first(6), [(FIRST, file)]),
+        [
+            needed([(FIRST, subset(&["a", "m-random"]))]),
+            needed([(FIRST, subset(&["m-random", "z"]))]),
+            needed([(FIRST, subset(&["m-random"]))]),
+            needed([(FIRST, CoveringSet::Whole)]),
+            needed([(FIRST, subset(&["a", "m-random"]))]),
+            needed([(FIRST, subset(&["m-random"]))]),
+            Coverage::NotReached,
+        ]
+    );
+}
+
+#[test]
+fn a_mutant_that_all_tests_of_a_partly_repeatable_file_can_reach_needs_the_whole_file() {
+    let run = |random: &[u32]| {
+        let tests = [passed("a", &[1], &[1]), passed("random", random, random)];
+        run_of(&tests, &outside(&[], &[]))
+    };
+    let file = MeasuredFile::from_two_runs(run(&[]), &run(&[2])).unwrap();
+    assert_eq!(
+        coverage(2, &imports_of_first(2), [(FIRST, file)]),
+        [
+            needed([(FIRST, CoveringSet::Whole)]),
+            needed([(FIRST, subset(&["random"]))]),
+        ]
+    );
+}
+
+#[test]
+fn a_partly_repeatable_file_counts_the_mutants_that_either_run_reached() {
+    assert_eq!(random_test_among_two_steady_tests().reached_mutants(), 5);
+}
+
+#[test]
+fn runs_with_another_structure_are_unrepeatable_although_a_test_repeats() {
+    let nothing = outside(&[], &[]);
+    let [a, b] = ["a", "b"].map(|name| passed(name, &[1], &[1]));
+    let tests = [a.clone(), b.clone()];
+    let mut in_one_group = completed(&tests, &nothing);
+    in_one_group["concurrentGroups"] = json!([["a", "b"]]);
+    let skipped = json!({ "id": "c", "outcome": "skipped" });
+    let base = run_of(&tests, &nothing);
+    for other in [
+        run_of(&tests, &outside(&[2], &[])),
+        run_of(&[a.clone(), passed("c", &[1], &[1])], &nothing),
+        run_of(&tests[..1], &nothing),
+        run_of(&[a, b, skipped], &nothing),
+        CompletedRun::from_reply(reply(&in_one_group, 0.0, 0.0)).unwrap(),
+    ] {
+        for (first, second) in [(&base, &other), (&other, &base)] {
+            let measured = MeasuredFile::from_two_runs(first.clone(), second).unwrap();
+            assert!(
+                matches!(measured, MeasuredFile::Unrepeatable { .. }),
+                "{other:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_in_which_no_test_repeats_is_unrepeatable() {
+    let run = |reached: &[u32]| {
+        let tests = ["a", "b"].map(|name| passed(name, reached, reached));
+        run_of(&tests, &outside(&[], &[]))
+    };
+    let measured = MeasuredFile::from_two_runs(run(&[1]), &run(&[])).unwrap();
+    assert!(matches!(measured, MeasuredFile::Unrepeatable { .. }));
+    assert!(!measured.is_fully_repeatable());
+}
+
+#[test]
+fn a_file_without_tests_that_repeats_is_fully_repeatable() {
+    assert!(repeatable(&[], &outside(&[1], &[1])).is_fully_repeatable());
+}
+
+#[test]
+fn only_a_fully_repeatable_file_is_batched() {
+    let steady = repeatable(
+        &[passed("a", &[1], &[1]), passed("b", &[], &[])],
+        &outside(&[], &[]),
+    );
+    let random = random_test_among_two_steady_tests();
+    assert!(steady.is_fully_repeatable() && steady.can_batch_mutant(mutant(1)));
+    assert!(!random.is_fully_repeatable() && !random.can_batch_mutant(mutant(1)));
+}
+
+#[test]
+fn a_widened_reach_holds_the_mutants_of_both_runs_and_the_largest_counts() {
+    let reach = |reached: &[u32], differing: &[u32], deferred: &[u32], steps: u64| -> Reach {
+        let mut reach = outside(reached, differing);
+        reach["deferred"] = json!(deferred);
+        reach["steps"] = json!(steps);
+        serde_json::from_value(reach).unwrap()
+    };
+    let first = reach(&[2, 5], &[5], &[7], 9);
+    let second = reach(&[1, 2], &[1, 5], &[3, 7], 4);
+    let expected = reach(&[1, 2, 5], &[1, 5], &[3, 7], 9);
+    for (mut widened, other) in [(first.clone(), &second), (second.clone(), &first)] {
+        widened.widen_to(other);
+        assert_eq!(widened, expected);
+    }
 }
