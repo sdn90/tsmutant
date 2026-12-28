@@ -2,13 +2,14 @@
 
 Direction: freeze the fast loop for pure Node unit tests (zero new Vite/Vitest parity features), and build real-world Vite/Vitest app support on real Vitest + runtime-observed caching + owned `fork()` snapshots.
 
-## Track A — Done (`feat/track-a-architecture`, base `92ae437`)
+## Track A — Done & Merged (`main`, base `92ae437`)
 
 | Item | Status | Commit | Summary |
 | --- | --- | --- | --- |
 | Vite-driven auto `--mutate` & Vitest 5 layout guard | Done | `1d69698` | `find_auto_source_files` unions `vitest_imports`, Rust import graph, `--diff` files, and `src/**` (filtered by helpers and `coverage.exclude`) instead of short-circuiting on `src/**`. Fixes `pim` (`1,132 -> 3,569` mutants including `server/domain.ts`). Refuses fast loop when Vitest 5 lacks `dist/browser.js` or `dist/runtime.js`. |
 | Per-test repeatability | Done | `1c67815` | Splits `CompletedRun::behaves_like` into `has_same_structure_as` + `unrepeatable_tests_against`. Deterministic sibling tests keep subset coverage `[det, unrep...]` while unreached imported mutants cover `[unrep...]`; `can_batch_mutant` and `RecordedBaseline::of` reject files with any unrepeatable test; `Reach::widen_to` takes max steps and unions mutant sets. |
 | Runtime-observed cache keys | Done | `b6d7e9e` | `harness/observe/inputs.ts` observes `process.env` reads (`envAll` on `ownKeys`), `process.loadEnvFile`, `node:fs`/`node:fs/promises`, `process.dlopen`, `node:sqlite`, and external-effect calls (`fetch`, `WebSocket`, `http`/`https`/`net`/`tls`/`dgram`/`dns`, `child_process`, `worker_threads`). Removes static `BuiltinReachesOutside` and `NameReachesOutside` refusals from `cache/key.rs`. Two-level store key `<base_key>-<observed_digest>` under format `tsmutant results 2`. |
+| Wave 1 polish (cost-gate, per-package scoping, absent probes, skip reporting) | Done | `fd8d996` | Collapses `CoveringSet::Subset` to `Whole` deterministically when `whole.steps >= 1_000` and `subset.steps * 2 >= whole.steps` (`pfinanace` `date.ts`: `24.10 s -> 17.84 s`, `314 -> 264` runs). Scopes `ofPackages` per package name via call stacks so `clock.test.ts`/`client.test.ts` stop inheriting `loadedNativeAddon` (`pfinanace` `date.ts` cache2: `0/9 -> 2/9` files, `49` runs reused). Allows absent outside-project `access`/`exists`/`lstat`/`stat` probes as `fsReads` (`whichrouter` `format.ts` cache2: `0/2 -> 2/2` files, `198` runs reused, `0.23 s` total vs `~49 s` cold). Surfaces mid-run invalidations with `Refusal::ChangedDuringRun`. |
 
 ### Track A Follow-ups (Not Blocking)
 
