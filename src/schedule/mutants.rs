@@ -13,7 +13,7 @@ use crate::baseline::routes::StockFiles;
 use crate::cache::outcomes::RunOutcomes;
 use crate::mutants::id::MutantId;
 use crate::schedule::plan::{PlannedRun, RunPurpose, plan_runs};
-use crate::schedule::trace::{RunTrace, TracedRun};
+use crate::schedule::trace::{RunTrace, TraceTiming, TracedRun};
 use crate::schedule::work::{
     ClosedMutant, MutantWork, OpenMutant, RunEnd, SuspectedMutant, Usability,
 };
@@ -79,6 +79,7 @@ pub fn run_mutants(
     stock: &StockFiles,
     relevance: &RelevanceOfStockFiles,
     known: &RunOutcomes,
+    trace: RunTrace,
 ) -> Result<FinishedMutants, WorkerError> {
     let mut open: Vec<_> = coverage
         .iter()
@@ -94,10 +95,14 @@ pub fn run_mutants(
     let mut mutants = vec![];
     let mut selections = BTreeMap::new();
     let claimed_checks = Mutex::new(BTreeSet::new());
+    let unusable_visit_files: Mutex<BTreeSet<TestFileId>> = Mutex::new(BTreeSet::new());
     let phase = MutantPhase {
         started: Instant::now(),
         known,
-        log: Mutex::new(RunLog::default()),
+        log: Mutex::new(RunLog {
+            trace,
+            ..RunLog::default()
+        }),
     };
     let load_observed = load_observed_mutants(measured);
     let mut by_stock_file: BTreeMap<TestFileId, Vec<OpenMutant>> = BTreeMap::new();
@@ -136,6 +141,13 @@ pub fn run_mutants(
             sleeping: VecDeque::new(),
         };
         let batch_results = pool.run_all(visit_work, |worker, (file, batch)| {
+            if unusable_visit_files
+                .lock()
+                .expect("a worker thread does not panic")
+                .contains(&file)
+            {
+                return Ok(Progress::Finished((vec![], vec![], batch)));
+            }
             let known_failing = batch[0].next_run().known_failing.clone();
             let trials: Vec<_> = batch
                 .iter()
@@ -159,11 +171,65 @@ pub fn run_mutants(
                 known_failing: &known_failing,
                 trials: &trials,
             };
+            let start_time_before = worker.start_time();
             let started = Instant::now();
             let exchange = worker.visit(RunLoop::Stock, request, total_limit)?;
             let elapsed = started.elapsed();
+            let timing = TraceTiming {
+                worker: worker.number(),
+                started: started - phase.started,
+                elapsed,
+                worker_start: worker.start_time() - start_time_before,
+            };
+            let reply = match &exchange {
+                Exchange::Replied(reply) => reply,
+                Exchange::Silent | Exchange::Stopped(_) => {
+                    {
+                        let mut log = phase.log();
+                        log.totals.worker += elapsed;
+                        for item in &batch {
+                            log.trace.push(TracedRun::from_visit(
+                                item.next_run(),
+                                item.purpose(),
+                                timing,
+                                &exchange,
+                                None,
+                            ));
+                        }
+                    }
+                    if matches!(exchange, Exchange::Silent) {
+                        unusable_visit_files
+                            .lock()
+                            .expect("a worker thread does not panic")
+                            .insert(file);
+                    }
+                    return Ok(Progress::Finished((vec![], vec![], batch)));
+                }
+            };
+            let load_ms = reply.load_ms;
+            let wall_ms = reply.wall_ms;
+            {
+                let by_mutant: BTreeMap<_, _> = reply
+                    .trials
+                    .iter()
+                    .map(|trial| (MutantId(trial.mutant), trial))
+                    .collect();
+                let mut log = phase.log();
+                log.totals.worker += elapsed;
+                for item in &batch {
+                    let run = item.next_run();
+                    let trial = by_mutant.get(&run.mutant).copied();
+                    log.trace.push(TracedRun::from_visit(
+                        run,
+                        item.purpose(),
+                        timing,
+                        &exchange,
+                        trial,
+                    ));
+                }
+            }
             let Exchange::Replied(reply) = exchange else {
-                return Ok(Progress::Finished((vec![], vec![], batch)));
+                unreachable!()
             };
             let mut by_mutant: BTreeMap<_, _> = reply
                 .trials
@@ -221,9 +287,13 @@ pub fn run_mutants(
             if executed > 0 {
                 let mut log = phase.log();
                 log.totals.runs += executed;
-                log.totals.worker += elapsed;
-                log.totals.load += milliseconds(reply.load_ms);
-                log.totals.tests += milliseconds(reply.wall_ms - reply.load_ms);
+                log.totals.load += milliseconds(load_ms);
+                log.totals.tests += milliseconds(wall_ms - load_ms);
+            } else {
+                unusable_visit_files
+                    .lock()
+                    .expect("a worker thread does not panic")
+                    .insert(file);
             }
             Ok(Progress::Finished((closed_out, suspected_out, open_out)))
         })?;
@@ -479,15 +549,13 @@ impl MutantPhase<'_> {
             trace,
             outcomes,
         } = &mut *self.log();
-        trace.push(TracedRun::new(
-            run,
-            purpose,
-            worker.number(),
-            started - self.started,
+        let timing = TraceTiming {
+            worker: worker.number(),
+            started: started - self.started,
             elapsed,
-            worker.start_time() - start_time_before,
-            &exchange,
-        ));
+            worker_start: worker.start_time() - start_time_before,
+        };
+        trace.push(TracedRun::new(run, purpose, timing, &exchange));
         totals.runs += 1;
         totals.worker += elapsed;
         Ok(match exchange {
@@ -533,37 +601,61 @@ impl MutantPhase<'_> {
             mutants: &mutants,
             wall_clock_limit_ms: wall_clock.as_millis().try_into().unwrap_or(u64::MAX),
         };
+        let start_time_before = worker.start_time();
         let started = Instant::now();
         let exchange = worker.evidence_batch(RunLoop::Stock, request, wall_clock)?;
         let elapsed = started.elapsed();
+        let timing = TraceTiming {
+            worker: worker.number(),
+            started: started - self.started,
+            elapsed,
+            worker_start: worker.start_time() - start_time_before,
+        };
         let RunLog {
-            totals, outcomes, ..
+            totals,
+            trace,
+            outcomes,
         } = &mut *self.log();
         totals.runs += 1;
         totals.worker += elapsed;
-        Ok(match exchange {
-            Exchange::Replied(reply) => {
-                totals.load += milliseconds(reply.load_ms);
-                totals.tests += milliseconds(reply.wall_ms - reply.load_ms);
-                let mut by_mutant: BTreeMap<_, _> = reply
-                    .results
-                    .into_iter()
-                    .map(|result| (result.mutant, result.outcome))
-                    .collect();
-                batch
-                    .iter()
-                    .map(|open| {
-                        let run = open.next_run();
-                        let outcome = by_mutant.remove(&run.mutant.0)??;
-                        let end = RunEnd::Outcome(outcome.clone());
-                        if !end.is_suspect_failure(run) {
-                            outcomes.record(run.file, Some(run.mutant), &run.tests, &outcome);
-                        }
-                        Some(end)
-                    })
-                    .collect()
+        let mut results = vec![None; batch.len()];
+        if let Exchange::Replied(reply) = &exchange {
+            totals.load += milliseconds(reply.load_ms);
+            totals.tests += milliseconds(reply.wall_ms - reply.load_ms);
+            let by_mutant: BTreeMap<_, _> = reply
+                .results
+                .iter()
+                .map(|result| (result.mutant, result))
+                .collect();
+            for (open, slot) in batch.iter().zip(&mut results) {
+                let run = open.next_run();
+                let result = by_mutant.get(&run.mutant.0).copied();
+                trace.push(TracedRun::from_batch(
+                    run,
+                    open.purpose(),
+                    timing,
+                    &exchange,
+                    result,
+                ));
+                if let Some(outcome) = result.and_then(|item| item.outcome.clone()) {
+                    let end = RunEnd::Outcome(outcome.clone());
+                    if !end.is_suspect_failure(run) {
+                        outcomes.record(run.file, Some(run.mutant), &run.tests, &outcome);
+                    }
+                    *slot = Some(end);
+                }
             }
-            Exchange::Silent | Exchange::Stopped(_) => vec![None; batch.len()],
-        })
+        } else {
+            for open in batch {
+                trace.push(TracedRun::from_batch(
+                    open.next_run(),
+                    open.purpose(),
+                    timing,
+                    &exchange,
+                    None,
+                ));
+            }
+        }
+        Ok(results)
     }
 }

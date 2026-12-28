@@ -38,6 +38,7 @@ use crate::report::survivors::SurvivorReport;
 use crate::run::settings::{ResolvedSuite, RunSettings};
 use crate::run::suite::{MeasuredSuite, SuiteInputs};
 use crate::schedule::mutants::{RunTotals, run_mutants};
+use crate::schedule::trace::RunTrace;
 use crate::verdict::{Coverage, IncompleteFiles};
 use crate::workers::error::WorkerError;
 use crate::workers::pool::WorkerPool;
@@ -220,7 +221,14 @@ pub fn run_project(
     if request.evidence == EvidenceMode::Reaching {
         apply_reaching_only(&mut coverage);
     }
-    let finished = timed(&mut times.mutants, || {
+    let trace = match request.trace {
+        Some(path) => RunTrace::create(path).map_err(|error| RunError::Trace {
+            path: path.into(),
+            error,
+        })?,
+        None => RunTrace::default(),
+    };
+    let mut finished = timed(&mut times.mutants, || {
         let relevance = RelevanceOfStockFiles::new(&build.manifest, measured, &suite.stock_files);
         run_mutants(
             &mut pool,
@@ -229,19 +237,18 @@ pub fn run_project(
             &suite.stock_files,
             &relevance,
             &suite.known,
+            trace,
         )
     })?;
+    if let (Some(path), Some(error)) = (request.trace, finished.trace.take_error()) {
+        return Err(RunError::Trace {
+            path: path.into(),
+            error,
+        });
+    }
     let cache = timed(&mut times.cache_write, || {
         request.cache.map(|_| suite.save(&finished.outcomes))
     });
-    if let Some(path) = request.trace {
-        File::create(path)
-            .and_then(|file| finished.trace.write_to(BufWriter::new(file)))
-            .map_err(|error| RunError::Trace {
-                path: path.into(),
-                error,
-            })?;
-    }
     let totals = finished.totals;
     let measured_files = suite.files() - suite.reused_files;
     let MeasuredSuite {

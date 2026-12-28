@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::fs;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use crate::baseline::cost::{ProcessorUse, RunCounts};
 use crate::baseline::file::MeasuredFile;
@@ -11,19 +13,24 @@ use crate::baseline::relevance::RelevanceOfStockFiles;
 use crate::baseline::routes::{StockFiles, StockReason};
 use crate::baseline::run::CompletedRun;
 use crate::baseline::tests::{failed as failed_test, passed as passed_test, reply, run_of};
+use crate::cache::outcomes::RunOutcomes;
 use crate::modules::manifest::Manifest;
 use crate::mutants::id::MutantId;
 use crate::schedule::budget::RunBudget;
-use crate::schedule::mutants::{START_OF_STOCK_LANE, work_items};
+use crate::schedule::mutants::{START_OF_STOCK_LANE, run_mutants, work_items};
 use crate::schedule::plan::{RunPurpose, plan_runs};
+use crate::schedule::trace::{RunTrace, TraceTiming, TracedRun};
 use crate::schedule::work::{
     ClosedMutant, Detection, MutantWork, OpenMutant, RunEnd, SuspectFailures, Usability,
 };
 use crate::suite::file::{TestFileId, TestName};
 use crate::verdict::Selection::{Covering, Whole};
 use crate::verdict::{Coverage, CoveringSelection, CoveringSet, NeededFiles, Status, status};
-use crate::workers::process::WorkerExit;
-use crate::workers::protocol::{CountsByTest, EvidenceOutcome, RunLimit};
+use crate::workers::pool::{Exchange, WorkerPool};
+use crate::workers::process::{WorkerExit, WorkerKind, WorkerLaunch};
+use crate::workers::protocol::{
+    BatchMutantResult, CountsByTest, EvidenceOutcome, EvidenceReply, ProcessState, RunLimit,
+};
 use crate::workers::run_loop::RunLoop;
 
 const MUTANT: MutantId = MutantId(NonZeroU32::MIN);
@@ -674,4 +681,263 @@ fn a_second_run_that_loses_its_worker_stays_a_second_run() {
         open.after(failed_in("a")),
         MutantWork::Suspected(_)
     ));
+}
+
+fn read_trace_lines(path: &std::path::Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn streaming_trace_writes_valid_jsonl_before_drop() {
+    let dir = TempDir::new().unwrap();
+    let trace_path = dir.path().join("trace.jsonl");
+    let mut trace = RunTrace::create(&trace_path).unwrap();
+    let (open, _) = open_with_two_runs();
+    let run = open.next_run();
+    let timing = TraceTiming {
+        worker: 0,
+        started: Duration::from_millis(5),
+        elapsed: Duration::from_millis(12),
+        worker_start: Duration::from_millis(2),
+    };
+    let single = Exchange::Replied(EvidenceReply {
+        request: 1,
+        outcome: EvidenceOutcome::Passed,
+        steps: 10,
+        timers: 0,
+        cpu_ms: 8.0,
+        idle_ms: 4.0,
+        load_ms: 3.0,
+        wall_ms: 12.0,
+        process: ProcessState::Clean,
+    });
+    trace.push(TracedRun::new(run, RunPurpose::Evidence, timing, &single));
+
+    let first = read_trace_lines(&trace_path);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["mode"], "single");
+    assert_eq!(first[0]["mutant"], 1);
+    assert_eq!(first[0]["file"], 0);
+    assert_eq!(first[0]["selection"], "covering");
+    assert_eq!(first[0]["isConfirmation"], false);
+    assert_eq!(first[0]["outcome"], "passed");
+
+    let batch_reply = Exchange::Replied(crate::workers::protocol::EvidenceBatchReply {
+        request: 2,
+        results: vec![BatchMutantResult {
+            mutant: NonZeroU32::MIN,
+            outcome: Some(EvidenceOutcome::Passed),
+            steps: 7,
+        }],
+        cpu_ms: 6.0,
+        idle_ms: 1.0,
+        load_ms: 2.0,
+        wall_ms: 7.0,
+        process: ProcessState::Clean,
+    });
+    let result = match &batch_reply {
+        Exchange::Replied(reply) => reply.results.first(),
+        _ => unreachable!(),
+    };
+    trace.push(TracedRun::from_batch(
+        run,
+        RunPurpose::Evidence,
+        timing,
+        &batch_reply,
+        result,
+    ));
+
+    let second = read_trace_lines(&trace_path);
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[1]["mode"], "batch");
+    assert_eq!(second[1]["outcome"], "passed");
+    assert_eq!(second[1]["steps"], 7);
+    assert!(trace.take_error().is_none());
+}
+
+#[test]
+fn visit_and_batch_emit_trace_and_trip_per_file_breaker_on_zero_executed() {
+    let dir = TempDir::new().unwrap();
+    let commands_log = dir.path().join("commands.jsonl");
+    let worker_script = dir.path().join("fake-worker.mjs");
+    fs::write(
+        &worker_script,
+        r#"import fs from 'node:fs';
+import net from 'node:net';
+import readline from 'node:readline';
+
+const portArg = process.argv.find((arg) => arg.startsWith('--port='));
+const port = Number(portArg.slice('--port='.length));
+const logPath = process.argv.find((arg) => arg.startsWith('--instrumented-source=')).slice('--instrumented-source='.length);
+
+const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+  socket.write(JSON.stringify({ kind: 'ready' }) + '\n');
+});
+const rl = readline.createInterface({ input: socket });
+rl.on('line', async (line) => {
+  const cmd = JSON.parse(line);
+  fs.appendFileSync(logPath, JSON.stringify({ kind: cmd.kind, file: cmd.file, count: (cmd.trials ?? cmd.mutants ?? []).length }) + '\n');
+  if (cmd.kind === 'visit') {
+    if (cmd.file === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      socket.write(JSON.stringify({
+        kind: 'visit',
+        request: cmd.request,
+        trials: cmd.trials.map((trial) => ({
+          mutant: trial.mutant,
+          outcome: { kind: 'needs-separate-load', reason: 'mock fallback' },
+          steps: 5,
+          wallMs: 1.0,
+        })),
+        cpuMs: 2.0,
+        idleMs: 38.0,
+        loadMs: 1.0,
+        wallMs: 40.0,
+        process: { kind: 'clean' },
+      }) + '\n');
+    } else {
+      socket.write(JSON.stringify({
+        kind: 'visit',
+        request: cmd.request,
+        trials: cmd.trials.map((trial) => ({
+          mutant: trial.mutant,
+          outcome: { kind: 'passed' },
+          steps: 9,
+          wallMs: 2.0,
+        })),
+        cpuMs: 2.0,
+        idleMs: 0.0,
+        loadMs: 1.0,
+        wallMs: 6.0,
+        process: { kind: 'clean' },
+      }) + '\n');
+    }
+  } else if (cmd.kind === 'evidence-batch') {
+    socket.write(JSON.stringify({
+      kind: 'evidence-batch',
+      request: cmd.request,
+      results: cmd.mutants.map((item) => ({
+        mutant: item.mutant,
+        outcome: { kind: 'passed' },
+        steps: 11,
+      })),
+      cpuMs: 3.0,
+      idleMs: 1.0,
+      loadMs: 2.0,
+      wallMs: 8.0,
+      process: { kind: 'clean' },
+    }) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let mut pool = WorkerPool::new(NonZeroUsize::MIN, dir.path());
+    pool.add_run_loop(WorkerLaunch {
+        program: worker_script,
+        build: dir.path().to_path_buf(),
+        kind: WorkerKind::Stock {
+            instrumented_source: commands_log.clone(),
+        },
+    });
+
+    let measured = BTreeMap::from([
+        (TestFileId(0), measured(&[("a", 1, 10)], 1)),
+        (TestFileId(1), measured(&[("b", 1, 10)], 1)),
+    ]);
+    let stock = StockFiles::from_iter([
+        (TestFileId(0), StockReason::Chosen),
+        (TestFileId(1), StockReason::Chosen),
+    ]);
+    let mut coverage = BTreeMap::new();
+    for id in 1..=35 {
+        coverage.insert(
+            MutantId(NonZeroU32::new(id).unwrap()),
+            Coverage::Needed(needed([(0, CoveringSet::Whole)])),
+        );
+    }
+    for id in 36..=38 {
+        coverage.insert(
+            MutantId(NonZeroU32::new(id).unwrap()),
+            Coverage::Needed(needed([(1, CoveringSet::Whole)])),
+        );
+    }
+
+    let trace_path = dir.path().join("trace.jsonl");
+    let trace = RunTrace::create(&trace_path).unwrap();
+    let mut finished = run_mutants(
+        &mut pool,
+        &coverage,
+        &measured,
+        &stock,
+        &RelevanceOfStockFiles::default(),
+        &RunOutcomes::default(),
+        trace,
+    )
+    .unwrap();
+    assert!(finished.trace.take_error().is_none());
+    assert_eq!(finished.mutants.len(), 38);
+
+    let commands: Vec<Value> = fs::read_to_string(&commands_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let file0_visits: Vec<_> = commands
+        .iter()
+        .filter(|cmd| cmd["kind"] == "visit" && cmd["file"] == 0)
+        .collect();
+    let file1_visits: Vec<_> = commands
+        .iter()
+        .filter(|cmd| cmd["kind"] == "visit" && cmd["file"] == 1)
+        .collect();
+    assert_eq!(file0_visits.len(), 1);
+    assert_eq!(file0_visits[0]["count"], 32);
+    assert_eq!(file1_visits.len(), 1);
+    assert_eq!(file1_visits[0]["count"], 3);
+
+    let traced = read_trace_lines(&trace_path);
+    let file0_visit_lines: Vec<_> = traced
+        .iter()
+        .filter(|line| line["mode"] == "visit" && line["file"] == 0)
+        .collect();
+    let file1_visit_lines: Vec<_> = traced
+        .iter()
+        .filter(|line| line["mode"] == "visit" && line["file"] == 1)
+        .collect();
+    let file0_batch_lines: Vec<_> = traced
+        .iter()
+        .filter(|line| line["mode"] == "batch" && line["file"] == 0)
+        .collect();
+    assert_eq!(file0_visit_lines.len(), 32);
+    assert!(
+        file0_visit_lines
+            .iter()
+            .all(|line| line["outcome"] == "needs-separate-load")
+    );
+    assert_eq!(file1_visit_lines.len(), 3);
+    assert!(
+        file1_visit_lines
+            .iter()
+            .all(|line| line["outcome"] == "passed")
+    );
+    assert_eq!(file0_batch_lines.len(), 35);
+    assert!(
+        file0_batch_lines
+            .iter()
+            .all(|line| line["outcome"] == "passed")
+    );
+
+    let visit0_elapsed_ms = file0_visit_lines[0]["elapsedMs"].as_f64().unwrap();
+    assert!(visit0_elapsed_ms >= 35.0, "{visit0_elapsed_ms}");
+    let total_worker_ms = finished.totals.worker.as_secs_f64() * 1000.0;
+    assert!(
+        total_worker_ms >= visit0_elapsed_ms,
+        "{total_worker_ms} < {visit0_elapsed_ms}"
+    );
 }

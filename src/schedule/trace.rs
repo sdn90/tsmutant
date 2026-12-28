@@ -1,5 +1,7 @@
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -8,14 +10,58 @@ use crate::schedule::plan::{PlannedRun, RunPurpose};
 use crate::suite::file::TestFileId;
 use crate::verdict::Selection;
 use crate::workers::pool::Exchange;
-use crate::workers::protocol::{EvidenceOutcome, EvidenceReply, ProcessState, RunLimit};
+use crate::workers::protocol::{
+    BatchMutantResult, EvidenceBatchReply, EvidenceOutcome, EvidenceReply, ProcessState, RunLimit,
+    VisitReply, VisitTrialOutcome, VisitTrialReply,
+};
 
 #[derive(Default)]
-pub struct RunTrace(Vec<TracedRun>);
+pub struct RunTrace {
+    runs: Vec<TracedRun>,
+    sink: Option<TraceSink>,
+}
+
+struct TraceSink {
+    out: BufWriter<File>,
+    error: Option<io::Error>,
+}
+
+impl TraceSink {
+    fn write(&mut self, run: &TracedRun) {
+        if self.error.is_some() {
+            return;
+        }
+        let result = (|| {
+            serde_json::to_writer(&mut self.out, run)?;
+            writeln!(self.out)?;
+            self.out.flush()
+        })();
+        if let Err(error) = result {
+            self.error = Some(error);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TraceTiming {
+    pub worker: usize,
+    pub started: Duration,
+    pub elapsed: Duration,
+    pub worker_start: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunMode {
+    Single,
+    Batch,
+    Visit,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TracedRun {
+    mode: RunMode,
     mutant: Option<NonZeroU32>,
     file: TestFileId,
     selection: Selection,
@@ -52,12 +98,31 @@ enum TracedEnd {
 }
 
 impl RunTrace {
-    pub fn push(&mut self, run: TracedRun) {
-        self.0.push(run);
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let file = File::create(path)?;
+        Ok(Self {
+            runs: Vec::new(),
+            sink: Some(TraceSink {
+                out: BufWriter::new(file),
+                error: None,
+            }),
+        })
     }
 
+    pub fn push(&mut self, run: TracedRun) {
+        match &mut self.sink {
+            Some(sink) => sink.write(&run),
+            None => self.runs.push(run),
+        }
+    }
+
+    pub fn take_error(&mut self) -> Option<io::Error> {
+        self.sink.as_mut().and_then(|sink| sink.error.take())
+    }
+
+    #[allow(dead_code)]
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        for run in &self.0 {
+        for run in &self.runs {
             serde_json::to_writer(&mut out, run)?;
             writeln!(out)?;
         }
@@ -65,30 +130,104 @@ impl RunTrace {
     }
 }
 
+fn duration_ms(time: Duration) -> f64 {
+    time.as_secs_f64() * 1000.0
+}
+
 impl TracedRun {
-    pub fn new(
+    fn build(
+        mode: RunMode,
         run: &PlannedRun,
         purpose: RunPurpose,
-        worker: usize,
-        started: Duration,
-        elapsed: Duration,
-        worker_start: Duration,
-        exchange: &Exchange<EvidenceReply>,
+        timing: TraceTiming,
+        end: TracedEnd,
     ) -> Self {
-        let milliseconds = |time: Duration| time.as_secs_f64() * 1000.0;
         Self {
+            mode,
             mutant: run.active_mutant(purpose).map(|mutant| mutant.0),
             file: run.file,
             selection: run.tests.selection(),
             is_confirmation: purpose == RunPurpose::Confirmation,
-            worker,
-            started_ms: milliseconds(started),
-            elapsed_ms: milliseconds(elapsed),
-            worker_start_ms: milliseconds(worker_start),
-            limit_ms: milliseconds(run.budget.wall_clock),
+            worker: timing.worker,
+            started_ms: duration_ms(timing.started),
+            elapsed_ms: duration_ms(timing.elapsed),
+            worker_start_ms: duration_ms(timing.worker_start),
+            limit_ms: duration_ms(run.budget.wall_clock),
             step_budget: run.budget.steps.total(),
-            end: TracedEnd::from(exchange),
+            end,
         }
+    }
+
+    pub fn new(
+        run: &PlannedRun,
+        purpose: RunPurpose,
+        timing: TraceTiming,
+        exchange: &Exchange<EvidenceReply>,
+    ) -> Self {
+        Self::build(
+            RunMode::Single,
+            run,
+            purpose,
+            timing,
+            TracedEnd::from(exchange),
+        )
+    }
+
+    pub fn from_batch(
+        run: &PlannedRun,
+        purpose: RunPurpose,
+        timing: TraceTiming,
+        exchange: &Exchange<EvidenceBatchReply>,
+        result: Option<&BatchMutantResult>,
+    ) -> Self {
+        let end = match exchange {
+            Exchange::Replied(reply) => TracedEnd::Replied {
+                outcome: result
+                    .and_then(|item| item.outcome.as_ref())
+                    .map_or("missing-result", outcome_name),
+                is_dirty: reply.process == ProcessState::Dirty,
+                steps: result.map_or(0, |item| item.steps),
+                timers: 0,
+                load_ms: reply.load_ms,
+                wall_ms: reply.wall_ms,
+                cpu_ms: reply.cpu_ms,
+                idle_ms: reply.idle_ms,
+            },
+            Exchange::Silent => TracedEnd::Silent,
+            Exchange::Stopped(_) => TracedEnd::WorkerStopped,
+        };
+        Self::build(RunMode::Batch, run, purpose, timing, end)
+    }
+
+    pub fn from_visit(
+        run: &PlannedRun,
+        purpose: RunPurpose,
+        timing: TraceTiming,
+        exchange: &Exchange<VisitReply>,
+        trial: Option<&VisitTrialReply>,
+    ) -> Self {
+        let end = match exchange {
+            Exchange::Replied(reply) => {
+                let outcome = match trial.map(|item| &item.outcome) {
+                    Some(VisitTrialOutcome::Evidence(outcome)) => outcome_name(outcome),
+                    Some(VisitTrialOutcome::NeedsSeparateLoad { .. }) => "needs-separate-load",
+                    None => "missing-result",
+                };
+                TracedEnd::Replied {
+                    outcome,
+                    is_dirty: reply.process == ProcessState::Dirty,
+                    steps: trial.map_or(0, |item| item.steps),
+                    timers: 0,
+                    load_ms: reply.load_ms,
+                    wall_ms: trial.map_or(reply.wall_ms, |item| item.wall_ms),
+                    cpu_ms: reply.cpu_ms,
+                    idle_ms: reply.idle_ms,
+                }
+            }
+            Exchange::Silent => TracedEnd::Silent,
+            Exchange::Stopped(_) => TracedEnd::WorkerStopped,
+        };
+        Self::build(RunMode::Visit, run, purpose, timing, end)
     }
 }
 
