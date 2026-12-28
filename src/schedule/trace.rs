@@ -206,6 +206,19 @@ impl TracedRun {
         exchange: &Exchange<VisitReply>,
         trial: Option<&VisitTrialReply>,
     ) -> Self {
+        let timing = match trial {
+            Some(item)
+                if matches!(item.outcome, VisitTrialOutcome::Evidence(_))
+                    && item.wall_ms.is_finite()
+                    && item.wall_ms >= 0.0 =>
+            {
+                TraceTiming {
+                    elapsed: Duration::from_secs_f64(item.wall_ms / 1000.0),
+                    ..timing
+                }
+            }
+            _ => timing,
+        };
         let end = match exchange {
             Exchange::Replied(reply) => {
                 let outcome = match trial.map(|item| &item.outcome) {

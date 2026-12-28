@@ -98,3 +98,56 @@ test('fake timers do not break the clock of the harness', async (context) => {
     message: testTimeoutMessage(5000),
   });
 });
+
+test('symbol and string slots saved and restored to undefined on globalThis stay clean and are deleted', async (context) => {
+  const { evidence } = await startFixture(context, {
+    'slot-reset.spec.ts': specModule(`
+      const symbolSlot = Symbol.for('tsmutant/test-slot');
+      const stringSlot = '~effect/Fiber/currentFiber';
+      it('checks slots are absent and restores them to undefined', () => {
+        expect(symbolSlot in globalThis).toBe(false);
+        expect(stringSlot in globalThis).toBe(false);
+        const previousSymbol = globalThis[symbolSlot];
+        const previousString = globalThis[stringSlot];
+        globalThis[symbolSlot] = 1;
+        globalThis[stringSlot] = {};
+        globalThis[symbolSlot] = previousSymbol;
+        globalThis[stringSlot] = previousString;
+      });`),
+  });
+
+  const first = await evidence('slot-reset.spec.ts', 1);
+  deepEqual([first.outcome, first.process], [passed, clean]);
+  const second = await evidence('slot-reset.spec.ts', 2);
+  deepEqual([second.outcome, second.process], [passed, clean]);
+});
+
+test('a leaked value on globalThis or undefined on Object.prototype still sets dirty', async (context) => {
+  const { evidence } = await startFixture(context, {
+    'slot-leak.spec.ts': specModule(`
+      const symbolSlot = Symbol.for('tsmutant/test-slot');
+      const stringSlot = '~effect/Fiber/currentFiber';
+      if (__tsmutant.active === 1) {
+        it('leaks symbol value', () => { globalThis[symbolSlot] = 1; });
+      } else if (__tsmutant.active === 2) {
+        it('leaks string value', () => { globalThis[stringSlot] = {}; });
+      } else if (__tsmutant.active === 3) {
+        it('leaks undefined on Object.prototype', () => { Object.prototype.leakedUndefined = undefined; });
+      } else {
+        it('sees clean realm', () => {
+          expect(symbolSlot in globalThis).toBe(false);
+          expect(stringSlot in globalThis).toBe(false);
+          expect('leakedUndefined' in Object.prototype).toBe(false);
+        });
+      }`),
+  });
+
+  const symLeak = await evidence('slot-leak.spec.ts', 1);
+  deepEqual(symLeak.process, { kind: 'dirty', reasons: ['globalThis[Symbol(tsmutant/test-slot)] changed'] });
+  const strLeak = await evidence('slot-leak.spec.ts', 2);
+  deepEqual(strLeak.process, { kind: 'dirty', reasons: ['globalThis[~effect/Fiber/currentFiber] changed'] });
+  const protoLeak = await evidence('slot-leak.spec.ts', 3);
+  deepEqual(protoLeak.process, { kind: 'dirty', reasons: ['Object.prototype[leakedUndefined] changed'] });
+  const after = await evidence('slot-leak.spec.ts', 4);
+  deepEqual([after.outcome, after.process], [passed, clean]);
+});

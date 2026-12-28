@@ -65,6 +65,19 @@ const isSameProperty = (
   left.enumerable === right.enumerable &&
   left.configurable === right.configurable;
 
+const isResetGlobalProperty = (
+  object: object,
+  descriptor: PropertyDescriptor | undefined,
+): boolean =>
+  object === globalThis &&
+  descriptor !== undefined &&
+  descriptor.value === undefined &&
+  descriptor.writable === true &&
+  descriptor.enumerable === true &&
+  descriptor.configurable === true &&
+  descriptor.get === undefined &&
+  descriptor.set === undefined;
+
 function restoreProperties(object: object, before: Properties): PropertyKey[] {
   const after = propertiesOf(object);
   const changed: PropertyKey[] = [];
@@ -73,10 +86,10 @@ function restoreProperties(object: object, before: Properties): PropertyKey[] {
     changed.push(key);
     Reflect.defineProperty(object, key, original);
   }
-  for (const key of after.keys()) {
+  for (const [key, descriptor] of after) {
     if (before.has(key)) continue;
-    changed.push(key);
     Reflect.deleteProperty(object, key);
+    if (!isResetGlobalProperty(object, descriptor)) changed.push(key);
   }
   return changed;
 }
