@@ -47,6 +47,7 @@ export interface EvidenceBatchCommand {
 
 export interface VisitTrial {
   readonly mutant: MutantId;
+  readonly startBefore?: TestId | undefined;
   readonly selection: TestSelection;
   readonly stepBudget: CountsByTest;
   readonly wallClockLimitMs: number;
@@ -223,8 +224,11 @@ function parseBatchMutant(value: unknown, path: string): BatchMutant {
 
 function parseVisitTrial(value: unknown, path: string): VisitTrial {
   const trial = object(value, path);
+  const startBefore =
+    trial['startBefore'] === undefined ? undefined : text(trial['startBefore'], `${path}.startBefore`);
   return {
     mutant: positive(trial['mutant'], `${path}.mutant`),
+    ...(startBefore !== undefined && { startBefore }),
     selection: parseSelection(trial['selection'], `${path}.selection`),
     stepBudget: parseCountsByTest(trial['stepBudget'], `${path}.stepBudget`),
     wallClockLimitMs: positive(trial['wallClockLimitMs'], `${path}.wallClockLimitMs`),

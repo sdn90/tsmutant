@@ -3,7 +3,7 @@ import { basename, dirname, join } from 'node:path';
 
 import type { TestProject } from 'vitest/node';
 
-import { cloudflarePool } from '../pool/worker-reuse.ts';
+import { cloudflarePool } from '../pool/choose-pool.ts';
 
 export type TestFileImports =
   | { readonly kind: 'modules'; readonly modules: readonly string[] }

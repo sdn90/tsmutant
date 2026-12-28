@@ -5,7 +5,7 @@ import type { Plugin } from 'vite';
 import type { TestModule, TestProject, Vitest } from 'vitest/node';
 
 import { vitestDirectory } from '../vitest/location.ts';
-import { choosePool, projectPool } from './pool/choose-pool.ts';
+import { choosePool } from './pool/choose-pool.ts';
 import type { PoolChoice } from './pool/choose-pool.ts';
 import { runSpec } from './pool/spec-run.ts';
 import type { SpecRun } from './pool/spec-run.ts';
@@ -126,18 +126,6 @@ export async function projectsOfTestFiles(
   return new Map([...projects].map(([testFile, ofFile]) => [testFile, [...ofFile].sort(byName)]));
 }
 
-const canKeepWorkerAfter: Record<
-  Extract<RunReport, { readonly outcome: unknown }>['outcome']['kind'],
-  boolean
-> = {
-  completed: true,
-  passed: true,
-  failed: true,
-  'over-budget': false,
-  'missing-tests': false,
-  unsupported: false,
-};
-
 export class StockInstance {
   readonly #opened: OpenedVitest;
   readonly #projects: ReadonlyMap<string, readonly TestProject[]>;
@@ -172,17 +160,6 @@ export class StockInstance {
     if (choice.kind === 'stock' && choice.vitest === 'stuck') throw new Error(choice.reason);
     project.provide('tsmutantRun', plan);
     const run = await this.#runOnce(project, testFile, choice, limits);
-    const hasClearEnd =
-      run.kind === 'reported' &&
-      run.unhandledErrors.length === 0 &&
-      (run.report.kind === 'visit'
-        ? true
-        : run.report.kind === 'evidence-batch'
-          ? run.report.results.every(
-              ({ outcome }) => outcome !== null && canKeepWorkerAfter[outcome.kind],
-            )
-          : canKeepWorkerAfter[run.report.outcome.kind]);
-    if (choice.kind === 'kept' && !hasClearEnd) choice.worker.retire();
     return run;
   }
 
@@ -193,7 +170,7 @@ export class StockInstance {
   #poolOf(project: TestProject): Promise<PoolChoice> {
     let choice = this.#pools.get(project);
     if (choice === undefined) {
-      choice = choosePool(project, projectPool(this.#opened.node, project));
+      choice = choosePool(project);
       this.#pools.set(project, choice);
     }
     return choice;
@@ -224,9 +201,7 @@ export class StockInstance {
     const wallMs = performance.now() - started;
     if (run === 'over limit') {
       this.#stop(choice);
-      const isUsable =
-        (await endsIn(running, endAfterStopMs)) &&
-        !(choice.kind === 'kept' && choice.worker.state.kind === 'failed');
+      const isUsable = await endsIn(running, endAfterStopMs);
       return { kind: 'stopped', vitest: isUsable ? 'usable' : 'stuck', wallMs };
     }
     return this.#describe(project, run, wallMs);
@@ -254,8 +229,8 @@ export class StockInstance {
   }
 
   #stop(choice: PoolChoice): void {
-    if (choice.kind === 'kept') {
-      void choice.worker.kill();
+    if (choice.kind === 'owned-fork') {
+      void choice.pool.killCurrent();
       return;
     }
     const { vitest } = this.#opened;

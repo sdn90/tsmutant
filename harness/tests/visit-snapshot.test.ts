@@ -350,3 +350,261 @@ test(
     }
   },
 );
+
+test(
+  'StockLane.visit forks before startBefore test so earlier slow test runs once on trunk',
+  { skip: skipWithoutBinary },
+  async (t) => {
+    if (loadForkAddon() === null) {
+      t.skip('fork addon unavailable in this environment');
+      return;
+    }
+
+    const fixture = createVisitFixture(t, {
+      'vitest.config.ts': `
+        import { defineConfig } from 'vitest/config';
+        export default defineConfig({
+          test: { pool: 'forks', hookTimeout: 500, testTimeout: 5000 },
+        });
+      `,
+      'src/calc.ts': `
+        export function scale(x: number): number {
+          return x * 2;
+        }
+        export function shift(x: number): number {
+          return x + 10;
+        }
+      `,
+      'tests/calc.test.ts': `
+        import { expect, it } from 'vitest';
+        import { scale, shift } from '../src/calc';
+
+        const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+        let shared = 0;
+
+        it('slow setup test runs once', async () => {
+          await delay(250);
+          shared = 3;
+          expect(shared).toBe(3);
+        });
+
+        it('reads shared state and calls scale', () => {
+          expect(scale(shared)).toBe(6);
+        });
+
+        it('checks shift', () => {
+          expect(shift(shared)).toBe(13);
+        });
+      `,
+    });
+
+    const killedScale = fixture.mutantId('src/calc.ts', 'x / 2');
+    const killedShift = fixture.mutantId('src/calc.ts', 'x - 10');
+    const reply = await fixture.lane.visit({
+      kind: 'visit',
+      request: 5,
+      file: fixture.fileId('tests/calc.test.ts'),
+      knownFailing: [],
+      trials: [
+        {
+          mutant: killedScale,
+          startBefore: 'reads shared state and calls scale',
+          selection: { kind: 'whole' },
+          stepBudget: { outsideTests: noLimit, tests: {} },
+          wallClockLimitMs: 5000,
+        },
+        {
+          mutant: killedShift,
+          startBefore: 'checks shift',
+          selection: { kind: 'whole' },
+          stepBudget: { outsideTests: noLimit, tests: {} },
+          wallClockLimitMs: 5000,
+        },
+      ],
+    });
+
+    equal(reply.trials.length, 2);
+    equal(reply.trials[0]!.outcome.kind, 'failed');
+    equal(reply.trials[1]!.outcome.kind, 'failed');
+    ok(reply.wallMs < 700, `expected trunk test to run once, wallMs=${reply.wallMs}`);
+  },
+);
+
+test(
+  'StockLane.visit relays dynamic import RPC inside forked trial child',
+  { skip: skipWithoutBinary },
+  async (t) => {
+    if (loadForkAddon() === null) {
+      t.skip('fork addon unavailable in this environment');
+      return;
+    }
+
+    const fixture = createVisitFixture(t, {
+      'vitest.config.ts': `
+        import { defineConfig } from 'vitest/config';
+        export default defineConfig({
+          test: { pool: 'forks', hookTimeout: 500, testTimeout: 5000 },
+        });
+      `,
+      'src/lazy.ts': `
+        export function doubled(x: number): number {
+          return x * 2;
+        }
+      `,
+      'src/entry.ts': `
+        export async function loadAndDouble(flag: boolean): Promise<number> {
+          if (!flag) return 0;
+          const mod = await import('./lazy');
+          return mod.doubled(5);
+        }
+      `,
+      'tests/entry.test.ts': `
+        import { expect, it } from 'vitest';
+        import { loadAndDouble } from '../src/entry';
+
+        it('dynamically imports inside trial', async () => {
+          expect(await loadAndDouble(true)).toBe(10);
+        });
+      `,
+    });
+
+    const killed = fixture.mutantId('src/entry.ts', 'true');
+    const reply = await fixture.lane.visit({
+      kind: 'visit',
+      request: 6,
+      file: fixture.fileId('tests/entry.test.ts'),
+      knownFailing: [],
+      trials: [
+        {
+          mutant: killed,
+          startBefore: 'dynamically imports inside trial',
+          selection: { kind: 'whole' },
+          stepBudget: { outsideTests: noLimit, tests: {} },
+          wallClockLimitMs: 5000,
+        },
+      ],
+    });
+
+    equal(reply.trials.length, 1);
+    equal(reply.trials[0]!.outcome.kind, 'failed');
+  },
+);
+
+test(
+  'StockLane.visit captures unhandled rejections inside forked trial child',
+  { skip: skipWithoutBinary },
+  async (t) => {
+    if (loadForkAddon() === null) {
+      t.skip('fork addon unavailable in this environment');
+      return;
+    }
+
+    const fixture = createVisitFixture(t, {
+      'vitest.config.ts': `
+        import { defineConfig } from 'vitest/config';
+        export default defineConfig({
+          test: { pool: 'forks', hookTimeout: 500, testTimeout: 5000 },
+        });
+      `,
+      'src/reject.ts': `
+        export function maybeReject(flag: boolean): void {
+          if (flag) return;
+          void Promise.reject(new Error('unhandled boom'));
+        }
+      `,
+      'tests/reject.test.ts': `
+        import { it } from 'vitest';
+        import { maybeReject } from '../src/reject';
+
+        it('runs cleanly unless mutant rejects asynchronously', async () => {
+          maybeReject(true);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+      `,
+    });
+
+    const killed = fixture.mutantId('src/reject.ts', 'false');
+    const reply = await fixture.lane.visit({
+      kind: 'visit',
+      request: 7,
+      file: fixture.fileId('tests/reject.test.ts'),
+      knownFailing: [],
+      trials: [
+        {
+          mutant: killed,
+          startBefore: 'runs cleanly unless mutant rejects asynchronously',
+          selection: { kind: 'whole' },
+          stepBudget: { outsideTests: noLimit, tests: {} },
+          wallClockLimitMs: 5000,
+        },
+      ],
+    });
+
+    equal(reply.trials.length, 1);
+    equal(reply.trials[0]!.outcome.kind, 'failed');
+    if (reply.trials[0]!.outcome.kind === 'failed') {
+      ok(reply.trials[0]!.outcome.message.includes('Unhandled error'), reply.trials[0]!.outcome.message);
+    }
+  },
+);
+
+test(
+  'StockLane.visit short-circuits remaining trials when beforeEach null-branch control fails',
+  { skip: skipWithoutBinary },
+  async (t) => {
+    if (loadForkAddon() === null) {
+      t.skip('fork addon unavailable in this environment');
+      return;
+    }
+
+    const fixture = createVisitFixture(t, {
+      'vitest.config.ts': `
+        import { defineConfig } from 'vitest/config';
+        export default defineConfig({
+          test: { pool: 'forks', hookTimeout: 500, testTimeout: 5000 },
+        });
+      `,
+      'src/pair.ts': `
+        export function inc(x: number): number {
+          return x + 1;
+        }
+      `,
+      'tests/pair.test.ts': `
+        import { expect, it } from 'vitest';
+        import { inc } from '../src/pair';
+
+        it('passes first', () => {
+          expect(true).toBe(true);
+        });
+
+        it('fails under null branch', () => {
+          expect(inc(1)).toBe(999);
+        });
+      `,
+    });
+
+    const ids = fixture.allMutants('src/pair.ts');
+    ok(ids.length >= 2);
+    const reply = await fixture.lane.visit({
+      kind: 'visit',
+      request: 8,
+      file: fixture.fileId('tests/pair.test.ts'),
+      knownFailing: [],
+      trials: ids.slice(0, 2).map((mutant) => ({
+        mutant,
+        startBefore: 'fails under null branch',
+        selection: { kind: 'whole' },
+        stepBudget: { outsideTests: noLimit, tests: {} },
+        wallClockLimitMs: 5000,
+      })),
+    });
+
+    equal(reply.trials.length, 2);
+    for (const trial of reply.trials) {
+      equal(trial.outcome.kind, 'needs-separate-load');
+      if (trial.outcome.kind === 'needs-separate-load') {
+        equal(trial.outcome.reason, 'null-branch-failed');
+      }
+    }
+  },
+);

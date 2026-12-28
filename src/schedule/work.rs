@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 
 use crate::mutants::id::MutantId;
 use crate::schedule::plan::{PlannedRun, RunPurpose, SelectedTests};
-use crate::suite::file::TestName;
+use crate::suite::file::{TestFileId, TestName};
 use crate::verdict::{CoveringSelection, EvidenceStore, Outcome};
 use crate::workers::process::WorkerExit;
 use crate::workers::protocol::{EvidenceOutcome, RunLimit};
@@ -151,6 +151,76 @@ impl OpenMutant {
 
     pub fn is_first_attempt(&self) -> bool {
         self.attempt == Attempt::First
+    }
+
+    pub fn whole_run_for_file(&self, file: TestFileId) -> Option<&PlannedRun> {
+        if self.next.file == file && self.next.tests == SelectedTests::Whole {
+            Some(&self.next)
+        } else {
+            self.later
+                .iter()
+                .find(|run| run.file == file && run.tests == SelectedTests::Whole)
+        }
+    }
+
+    pub fn is_promotable_to_whole(&self) -> bool {
+        matches!(self.next.tests, SelectedTests::Covering(_))
+            && self
+                .later
+                .iter()
+                .any(|run| run.file == self.next.file && run.tests == SelectedTests::Whole)
+    }
+
+    pub fn after_whole_visit(mut self, end: RunEnd) -> MutantWork {
+        let file = self.next.file;
+        let Some(whole_index) = self
+            .later
+            .iter()
+            .position(|run| run.file == file && run.tests == SelectedTests::Whole)
+        else {
+            return self.after(end);
+        };
+        if !matches!(self.next.tests, SelectedTests::Covering(_)) {
+            return self.after(end);
+        }
+        let whole_run = self.later.remove(whole_index).expect("whole_index is valid");
+        if !self.is_confirmation && end.is_suspect_failure(&whole_run) {
+            self.suspect_failures.seen += 1;
+            return MutantWork::Open(Self {
+                next: whole_run,
+                is_confirmation: true,
+                attempt: Attempt::First,
+                ..self
+            });
+        }
+        let finding = match (end, self.attempt) {
+            (RunEnd::Outcome(outcome), _) => Finding::from(outcome),
+            (RunEnd::NoAnswer, _) => Finding::Detected(Outcome::OverBudget, Detection::NoAnswer),
+            (RunEnd::WorkerStopped(_), Attempt::First) => {
+                self.later.insert(whole_index, whole_run);
+                self.attempt = Attempt::AfterWorkerStop;
+                return MutantWork::Interrupted(self);
+            }
+            (RunEnd::WorkerStopped(exit), Attempt::AfterWorkerStop) => Finding::from(exit),
+        };
+        match finding {
+            Finding::Passed => {
+                self.suspect_failures.not_repeated += u32::from(self.is_confirmation);
+                self.evidence.record(self.next.key(), Outcome::Pass);
+                self.evidence.record(whole_run.key(), Outcome::Pass);
+            }
+            Finding::Undecided(reason) => {
+                self.undecided.push(reason);
+            }
+            Finding::Detected(outcome, detection) => {
+                self.evidence.record(whole_run.key(), outcome);
+                return MutantWork::Closed(self.close(Some(detection)));
+            }
+        }
+        match self.advance() {
+            ControlFlow::Continue(open) => MutantWork::Open(open),
+            ControlFlow::Break(closed) => MutantWork::Closed(closed),
+        }
     }
 
     pub fn after(mut self, end: RunEnd) -> MutantWork {

@@ -1,18 +1,17 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::ControlFlow;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::baseline::cost::{ProcessorUse, milliseconds};
-use crate::baseline::coverage::load_observed_mutants;
 use crate::baseline::file::MeasuredFile;
 use crate::baseline::relevance::RelevanceOfStockFiles;
 use crate::baseline::routes::StockFiles;
 use crate::cache::outcomes::RunOutcomes;
 use crate::mutants::id::MutantId;
-use crate::schedule::plan::{PlannedRun, RunPurpose, plan_runs};
+use crate::schedule::plan::{PlannedRun, RunPurpose, SelectedTests, plan_runs};
 use crate::schedule::trace::{RunTrace, TraceTiming, TracedRun};
 use crate::schedule::work::{
     ClosedMutant, MutantWork, OpenMutant, RunEnd, SuspectedMutant, Usability,
@@ -70,6 +69,7 @@ enum StoppedMutant {
 enum WorkUnit {
     Single(Box<OpenMutant>),
     Batch(Vec<OpenMutant>),
+    Visit(TestFileId, Vec<OpenMutant>),
 }
 
 pub fn run_mutants(
@@ -104,227 +104,43 @@ pub fn run_mutants(
             ..RunLog::default()
         }),
     };
-    let load_observed = load_observed_mutants(measured);
-    let mut by_stock_file: BTreeMap<TestFileId, Vec<OpenMutant>> = BTreeMap::new();
-    let mut rest = vec![];
-    for item in open {
-        let next = item.next_run();
-        let can_visit = next.run_loop == RunLoop::Stock
-            && !load_observed.contains_key(&next.mutant)
-            && known.find(next.file, Some(next.mutant), &next.tests).is_none();
-        if can_visit {
-            by_stock_file.entry(next.file).or_default().push(item);
-        } else {
-            rest.push(item);
-        }
-    }
-    let mut visit_batches: VecDeque<(TestFileId, Vec<OpenMutant>)> = VecDeque::new();
-    for (file, mut group) in by_stock_file {
-        if group.len() < 2 {
-            rest.extend(group);
-            continue;
-        }
-        while !group.is_empty() {
-            let take = group.len().min(VISIT_BATCH_SIZE);
-            let batch: Vec<_> = group.drain(..take).collect();
-            if batch.len() >= 2 {
-                visit_batches.push_back((file, batch));
-            } else {
-                rest.extend(batch);
-            }
-        }
-    }
-    open = rest;
-    if !visit_batches.is_empty() {
-        let visit_work = WorkItems {
-            busy: visit_batches,
-            sleeping: VecDeque::new(),
-        };
-        let batch_results = pool.run_all(visit_work, |worker, (file, batch)| {
-            if unusable_visit_files
-                .lock()
-                .expect("a worker thread does not panic")
-                .contains(&file)
-            {
-                return Ok(Progress::Finished((vec![], vec![], batch)));
-            }
-            let known_failing = batch[0].next_run().known_failing.clone();
-            let trials: Vec<_> = batch
-                .iter()
-                .map(|item| {
-                    let run = item.next_run();
-                    let wall_clock = run.budget.wall_clock.as_millis();
-                    VisitTrial {
-                        mutant: run.mutant.0,
-                        selection: run.tests.for_worker(),
-                        step_budget: &run.budget.steps,
-                        wall_clock_limit_ms: wall_clock.try_into().unwrap_or(u64::MAX),
-                    }
-                })
-                .collect();
-            let total_limit: Duration = batch
-                .iter()
-                .map(|item| item.next_run().budget.wall_clock)
-                .sum();
-            let request = VisitRun {
-                file,
-                known_failing: &known_failing,
-                trials: &trials,
-            };
-            let start_time_before = worker.start_time();
-            let started = Instant::now();
-            let exchange = worker.visit(RunLoop::Stock, request, total_limit)?;
-            let elapsed = started.elapsed();
-            let timing = TraceTiming {
-                worker: worker.number(),
-                started: started - phase.started,
-                elapsed,
-                worker_start: worker.start_time() - start_time_before,
-            };
-            let reply = match &exchange {
-                Exchange::Replied(reply) => reply,
-                Exchange::Silent | Exchange::Stopped(_) => {
-                    {
-                        let mut log = phase.log();
-                        log.totals.worker += elapsed;
-                        for item in &batch {
-                            log.trace.push(TracedRun::from_visit(
-                                item.next_run(),
-                                item.purpose(),
-                                timing,
-                                &exchange,
-                                None,
-                            ));
-                        }
-                    }
-                    if matches!(exchange, Exchange::Silent) {
-                        unusable_visit_files
-                            .lock()
-                            .expect("a worker thread does not panic")
-                            .insert(file);
-                    }
-                    return Ok(Progress::Finished((vec![], vec![], batch)));
-                }
-            };
-            let load_ms = reply.load_ms;
-            let wall_ms = reply.wall_ms;
-            {
-                let by_mutant: BTreeMap<_, _> = reply
-                    .trials
-                    .iter()
-                    .map(|trial| (MutantId(trial.mutant), trial))
-                    .collect();
-                let mut log = phase.log();
-                log.totals.worker += elapsed;
-                for item in &batch {
-                    let run = item.next_run();
-                    let trial = by_mutant.get(&run.mutant).copied();
-                    log.trace.push(TracedRun::from_visit(
-                        run,
-                        item.purpose(),
-                        timing,
-                        &exchange,
-                        trial,
-                    ));
-                }
-            }
-            let Exchange::Replied(reply) = exchange else {
-                unreachable!()
-            };
-            let mut by_mutant: BTreeMap<_, _> = reply
-                .trials
-                .into_iter()
-                .map(|trial| (MutantId(trial.mutant), trial))
-                .collect();
-            let mut closed_out = vec![];
-            let mut suspected_out = vec![];
-            let mut open_out = vec![];
-            let mut executed = 0u32;
-            for item in batch {
-                let run = item.next_run().clone();
-                let Some(trial) = by_mutant.remove(&run.mutant) else {
-                    open_out.push(item);
-                    continue;
-                };
-                match trial.outcome {
-                    VisitTrialOutcome::NeedsSeparateLoad { .. } => open_out.push(item),
-                    VisitTrialOutcome::Evidence(outcome) => {
-                        executed += 1;
-                        let end = RunEnd::Outcome(outcome.clone());
-                        if !end.is_suspect_failure(&run) {
-                            phase.log().outcomes.record(
-                                run.file,
-                                Some(run.mutant),
-                                &run.tests,
-                                &outcome,
-                                reply.observed.as_deref(),
-                            );
-                        }
-                        match item.after(end) {
-                            MutantWork::Closed(closed) => closed_out.push(closed),
-                            MutantWork::Open(next) | MutantWork::Interrupted(next) => {
-                                open_out.push(next);
-                            }
-                            MutantWork::Suspected(suspect) => {
-                                let is_first = claimed_checks
-                                    .lock()
-                                    .expect("a worker thread does not panic")
-                                    .insert(suspect.covering().clone());
-                                let check = if is_first {
-                                    let end = phase.run(
-                                        worker,
-                                        suspect.run(),
-                                        RunPurpose::SelectionCheck,
-                                        true,
-                                    )?;
-                                    Some(Usability::from_run_with_no_mutant(&end))
-                                } else {
-                                    None
-                                };
-                                suspected_out.push((suspect, check));
-                            }
-                        }
-                    }
-                }
-            }
-            if executed > 0 {
-                let mut log = phase.log();
-                log.totals.runs += executed;
-                log.totals.load += milliseconds(load_ms);
-                log.totals.tests += milliseconds(wall_ms - load_ms);
-            } else {
-                unusable_visit_files
-                    .lock()
-                    .expect("a worker thread does not panic")
-                    .insert(file);
-            }
-            Ok(Progress::Finished((closed_out, suspected_out, open_out)))
-        })?;
-        let mut suspects = vec![];
-        for (closed_out, suspected_out, open_out) in batch_results {
-            mutants.extend(closed_out);
-            open.extend(open_out);
-            for (suspect, check) in suspected_out {
-                if let Some(usability) = check {
-                    selections.insert(suspect.covering().clone(), usability);
-                }
-                suspects.push(suspect);
-            }
-        }
-        for suspect in suspects {
-            let usability = selections[suspect.covering()];
-            match suspect.judge(usability) {
-                ControlFlow::Continue(next) => open.push(next),
-                ControlFlow::Break(closed) => mutants.push(closed),
-            }
-        }
-    }
     while !open.is_empty() || !single_only.is_empty() {
+        let mut next_open = Vec::with_capacity(open.len());
+        for item in mem::take(&mut open) {
+            let run = item.next_run();
+            if run.run_loop == RunLoop::Stock
+                && item.is_promotable_to_whole()
+                && let Some(outcome) =
+                    known.find(run.file, Some(run.mutant), &SelectedTests::Whole)
+            {
+                phase.log().totals.reused += 1;
+                match item.after_whole_visit(RunEnd::Outcome(outcome.clone())) {
+                    MutantWork::Closed(closed) => mutants.push(closed),
+                    MutantWork::Open(next) | MutantWork::Interrupted(next) => {
+                        next_open.push(next);
+                    }
+                    MutantWork::Suspected(suspect) => {
+                        panic!("promoted whole visit cannot be suspected: {:?}", suspect.run());
+                    }
+                }
+                continue;
+            }
+            next_open.push(item);
+        }
+        open = next_open;
+        if open.is_empty() && single_only.is_empty() {
+            break;
+        }
+        let unusable_snapshot = unusable_visit_files
+            .lock()
+            .expect("a worker thread does not panic")
+            .clone();
         let work = batched_work_items(
             mem::take(&mut open),
             mem::take(&mut single_only),
             measured,
             known,
+            &unusable_snapshot,
             pool.sleeping_workers(),
         );
         let finish_suspected = |worker: &mut Worker,
@@ -348,7 +164,18 @@ pub fn run_mutants(
                 let is_first_attempt = open.is_first_attempt();
                 let end = phase.run(worker, open.next_run(), open.purpose(), is_first_attempt)?;
                 match open.after(end) {
-                    MutantWork::Open(next) => *open = next,
+                    MutantWork::Open(next) => {
+                        let unusable = unusable_visit_files
+                            .lock()
+                            .expect("a worker thread does not panic")
+                            .contains(&next.next_run().file);
+                        if (!unusable && can_visit(&next, measured, known, &BTreeSet::new()))
+                            || can_batch(&next, measured, known)
+                        {
+                            return Ok(Progress::Finished(vec![StoppedMutant::Requeue(next)]));
+                        }
+                        *open = next;
+                    }
                     MutantWork::Interrupted(next) => {
                         return Ok(Progress::Interrupted(WorkUnit::Single(Box::new(next))));
                     }
@@ -376,6 +203,186 @@ pub fn run_mutants(
                             results.push(finish_suspected(worker, suspect)?);
                         }
                     }
+                }
+                Ok(Progress::Finished(results))
+            }
+            WorkUnit::Visit(file, batch) => {
+                if unusable_visit_files
+                    .lock()
+                    .expect("a worker thread does not panic")
+                    .contains(&file)
+                {
+                    return Ok(Progress::Finished(
+                        batch.into_iter().map(StoppedMutant::Requeue).collect(),
+                    ));
+                }
+                let known_failing: Vec<_> = measured[&file].known_failures().keys().cloned().collect();
+                let promoted_flags: Vec<bool> =
+                    batch.iter().map(OpenMutant::is_promotable_to_whole).collect();
+                let effective_runs: Vec<PlannedRun> = batch
+                    .iter()
+                    .zip(&promoted_flags)
+                    .map(|(item, &promoted)| {
+                        if promoted {
+                            item.whole_run_for_file(file)
+                                .expect("promotable has whole run")
+                                .clone()
+                        } else {
+                            item.next_run().clone()
+                        }
+                    })
+                    .collect();
+                let trials: Vec<_> = effective_runs
+                    .iter()
+                    .map(|run| VisitTrial {
+                        mutant: run.mutant.0,
+                        start_before: measured[&file].visit_start_before(run.mutant),
+                        selection: run.tests.for_worker(),
+                        step_budget: &run.budget.steps,
+                        wall_clock_limit_ms: run
+                            .budget
+                            .wall_clock
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(u64::MAX),
+                    })
+                    .collect();
+                let trials_wall_sum: Duration = effective_runs
+                    .iter()
+                    .map(|run| run.budget.wall_clock)
+                    .sum();
+                let total_limit = (trials_wall_sum.saturating_mul(2) + Duration::from_secs(20))
+                    .max(Duration::from_secs(30));
+                let request = VisitRun {
+                    file,
+                    known_failing: &known_failing,
+                    trials: &trials,
+                };
+                let start_time_before = worker.start_time();
+                let started = Instant::now();
+                let exchange = worker.visit(RunLoop::Stock, request, total_limit)?;
+                let elapsed = started.elapsed();
+                let timing = TraceTiming {
+                    worker: worker.number(),
+                    started: started - phase.started,
+                    elapsed,
+                    worker_start: worker.start_time() - start_time_before,
+                };
+                let reply = match &exchange {
+                    Exchange::Replied(reply) => reply,
+                    Exchange::Silent | Exchange::Stopped(_) => {
+                        {
+                            let mut log = phase.log();
+                            log.totals.worker += elapsed;
+                            for (item, effective_run) in batch.iter().zip(&effective_runs) {
+                                log.trace.push(TracedRun::from_visit(
+                                    effective_run,
+                                    item.purpose(),
+                                    timing,
+                                    &exchange,
+                                    None,
+                                ));
+                            }
+                        }
+                        if matches!(exchange, Exchange::Silent) {
+                            unusable_visit_files
+                                .lock()
+                                .expect("a worker thread does not panic")
+                                .insert(file);
+                        }
+                        return Ok(Progress::Finished(
+                            batch.into_iter().map(StoppedMutant::Fallback).collect(),
+                        ));
+                    }
+                };
+                let load_ms = reply.load_ms;
+                let wall_ms = reply.wall_ms;
+                {
+                    let by_mutant: BTreeMap<_, _> = reply
+                        .trials
+                        .iter()
+                        .map(|trial| (MutantId(trial.mutant), trial))
+                        .collect();
+                    let mut log = phase.log();
+                    log.totals.worker += elapsed;
+                    for (item, effective_run) in batch.iter().zip(&effective_runs) {
+                        let trial = by_mutant.get(&effective_run.mutant).copied();
+                        log.trace.push(TracedRun::from_visit(
+                            effective_run,
+                            item.purpose(),
+                            timing,
+                            &exchange,
+                            trial,
+                        ));
+                    }
+                }
+                let Exchange::Replied(reply) = exchange else {
+                    unreachable!()
+                };
+                let mut by_mutant: BTreeMap<_, _> = reply
+                    .trials
+                    .into_iter()
+                    .map(|trial| (MutantId(trial.mutant), trial))
+                    .collect();
+                let mut results = Vec::with_capacity(batch.len());
+                let mut needs_separate = vec![];
+                let mut executed = 0u32;
+                for ((item, promoted), effective_run) in batch
+                    .into_iter()
+                    .zip(promoted_flags)
+                    .zip(effective_runs)
+                {
+                    let Some(trial) = by_mutant.remove(&effective_run.mutant) else {
+                        needs_separate.push(item);
+                        continue;
+                    };
+                    match trial.outcome {
+                        VisitTrialOutcome::NeedsSeparateLoad { .. } => {
+                            needs_separate.push(item);
+                        }
+                        VisitTrialOutcome::Evidence(outcome) => {
+                            executed += 1;
+                            let end = RunEnd::Outcome(outcome.clone());
+                            if !end.is_suspect_failure(&effective_run) {
+                                phase.log().outcomes.record(
+                                    effective_run.file,
+                                    Some(effective_run.mutant),
+                                    &effective_run.tests,
+                                    &outcome,
+                                    reply.observed.as_deref(),
+                                );
+                            }
+                            let work_result = if promoted {
+                                item.after_whole_visit(end)
+                            } else {
+                                item.after(end)
+                            };
+                            match work_result {
+                                MutantWork::Closed(closed) => {
+                                    results.push(StoppedMutant::Closed(closed));
+                                }
+                                MutantWork::Open(next) | MutantWork::Interrupted(next) => {
+                                    results.push(StoppedMutant::Requeue(next));
+                                }
+                                MutantWork::Suspected(suspect) => {
+                                    results.push(finish_suspected(worker, suspect)?);
+                                }
+                            }
+                        }
+                    }
+                }
+                if executed > 0 {
+                    let mut log = phase.log();
+                    log.totals.runs += executed;
+                    log.totals.load += milliseconds(load_ms);
+                    log.totals.tests += milliseconds((wall_ms - load_ms).max(0.0));
+                    results.extend(needs_separate.into_iter().map(StoppedMutant::Fallback));
+                } else {
+                    unusable_visit_files
+                        .lock()
+                        .expect("a worker thread does not panic")
+                        .insert(file);
+                    results.extend(needs_separate.into_iter().map(StoppedMutant::Requeue));
                 }
                 Ok(Progress::Finished(results))
             }
@@ -419,6 +426,21 @@ pub fn run_mutants(
     })
 }
 
+fn can_visit(
+    open: &OpenMutant,
+    measured: &BTreeMap<TestFileId, MeasuredFile>,
+    known: &RunOutcomes,
+    unusable_visit_files: &BTreeSet<TestFileId>,
+) -> bool {
+    let run = open.next_run();
+    open.purpose() == RunPurpose::Evidence
+        && open.is_first_attempt()
+        && run.run_loop == RunLoop::Stock
+        && !unusable_visit_files.contains(&run.file)
+        && measured[&run.file].can_visit_mutant(run.mutant)
+        && known.find(run.file, Some(run.mutant), &run.tests).is_none()
+}
+
 fn can_batch(
     open: &OpenMutant,
     measured: &BTreeMap<TestFileId, MeasuredFile>,
@@ -433,15 +455,50 @@ fn can_batch(
 }
 
 fn batched_work_items(
-    batchable_candidates: Vec<OpenMutant>,
+    candidates: Vec<OpenMutant>,
     single_only: Vec<OpenMutant>,
     measured: &BTreeMap<TestFileId, MeasuredFile>,
     known: &RunOutcomes,
+    unusable_visit_files: &BTreeSet<TestFileId>,
     sleeping_workers: u32,
 ) -> WorkItems<WorkUnit> {
+    let mut by_visit_file: BTreeMap<TestFileId, Vec<OpenMutant>> = BTreeMap::new();
+    let mut rest = vec![];
+    for open in candidates {
+        if can_visit(&open, measured, known, unusable_visit_files) {
+            by_visit_file
+                .entry(open.next_run().file)
+                .or_default()
+                .push(open);
+        } else {
+            rest.push(open);
+        }
+    }
+    let mut visits: Vec<WorkUnit> = vec![];
+    for (file, mut group) in by_visit_file {
+        if group.len() < 2 {
+            rest.extend(group);
+            continue;
+        }
+        let file_measured = &measured[&file];
+        group.sort_by_key(|item| {
+            let mutant = item.next_run().mutant;
+            (file_measured.visit_sort_key(mutant), mutant)
+        });
+        while group.len() > VISIT_BATCH_SIZE {
+            let remaining = group.split_off(VISIT_BATCH_SIZE);
+            visits.push(WorkUnit::Visit(file, group));
+            group = remaining;
+        }
+        if group.len() >= 2 {
+            visits.push(WorkUnit::Visit(file, group));
+        } else {
+            rest.extend(group);
+        }
+    }
     let mut by_file: BTreeMap<TestFileId, Vec<OpenMutant>> = BTreeMap::new();
     let mut singles = single_only;
-    for open in batchable_candidates {
+    for open in rest {
         if can_batch(&open, measured, known) {
             by_file.entry(open.next_run().file).or_default().push(open);
         } else {
@@ -451,9 +508,9 @@ fn batched_work_items(
     let mut batches: Vec<Vec<OpenMutant>> = vec![];
     for (_, mut group) in by_file {
         while group.len() > STOCK_BATCH_SIZE {
-            let rest = group.split_off(STOCK_BATCH_SIZE);
+            let remaining = group.split_off(STOCK_BATCH_SIZE);
             batches.push(group);
-            group = rest;
+            group = remaining;
         }
         if group.len() >= 2 {
             batches.push(group);
@@ -462,9 +519,9 @@ fn batched_work_items(
         }
     }
     let single_work = work_items(singles, measured, sleeping_workers);
-    let busy = batches
+    let busy = visits
         .into_iter()
-        .map(WorkUnit::Batch)
+        .chain(batches.into_iter().map(WorkUnit::Batch))
         .chain(
             single_work
                 .busy

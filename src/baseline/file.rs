@@ -128,6 +128,30 @@ impl MeasuredFile {
             Self::Unrepeatable { .. } => false,
         }
     }
+
+    pub fn can_visit_mutant(&self, mutant: MutantId) -> bool {
+        match self {
+            Self::Repeatable(run) => !run.outside_tests.differing.contains(&mutant.0),
+            Self::Unrepeatable { .. } => false,
+        }
+    }
+
+    pub fn visit_start_before(&self, mutant: MutantId) -> Option<&TestName> {
+        match self {
+            Self::Repeatable(run) => run.first_test_reaching(mutant),
+            Self::Unrepeatable { .. } => None,
+        }
+    }
+
+    pub fn visit_sort_key(&self, mutant: MutantId) -> usize {
+        match self {
+            Self::Repeatable(run) => run
+                .first_test_reaching(mutant)
+                .and_then(|test| run.test_order_index(test))
+                .map_or(0, |index| index + 1),
+            Self::Unrepeatable { .. } => 0,
+        }
+    }
 }
 
 #[derive(Debug, Default)]

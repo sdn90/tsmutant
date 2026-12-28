@@ -1,65 +1,50 @@
-import type { PoolRunnerInitializer, TestProject } from 'vitest/node';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 
-import { KeptWorker } from './kept-worker.ts';
-import type { WorkerLife } from './kept-worker.ts';
-import { checkKeptWorker } from './start-check.ts';
+import type { TestProject } from 'vitest/node';
 
-type PoolWorkerConstructor = new (options: Parameters<PoolRunnerInitializer['createPoolWorker']>[0]) => ReturnType<PoolRunnerInitializer['createPoolWorker']>;
+import { vitestDirectory } from '../../vitest/location.ts';
+import { loadForkAddon } from '../snapshot/fork.ts';
+import { OwnedForkPool } from './fork-pool.ts';
 
-type VitestNode = Pick<typeof import('vitest/node'), 'ForksPoolWorker' | 'ThreadsPoolWorker'> & {
-  readonly VmForksPoolWorker?: PoolWorkerConstructor;
-};
+export const cloudflarePool = 'cloudflare-pool';
 
 export type PoolChoice =
-  | {
-      readonly kind: 'kept';
-      readonly worker: KeptWorker;
-      readonly overriddenSettings: readonly 'isolate'[];
-    }
+  | { readonly kind: 'owned-fork'; readonly pool: OwnedForkPool }
   | { readonly kind: 'stock'; readonly reason: string; readonly vitest: 'usable' | 'stuck' };
 
-export function projectPool(
-  { ForksPoolWorker, ThreadsPoolWorker, VmForksPoolWorker }: VitestNode,
-  { config }: TestProject,
-): PoolRunnerInitializer | undefined {
-  switch (config.pool) {
-    case 'forks':
-      return { name: 'forks', createPoolWorker: (options) => new ForksPoolWorker(options) };
-    case 'threads':
-      return { name: 'threads', createPoolWorker: (options) => new ThreadsPoolWorker(options) };
-    case 'vmForks':
-      return VmForksPoolWorker !== undefined
-        ? { name: 'vmForks', createPoolWorker: (options) => new VmForksPoolWorker(options) }
-        : undefined;
-    default:
-      return config.poolRunner?.name === config.pool ? config.poolRunner : undefined;
-  }
-}
-
-export async function choosePool(
-  project: TestProject,
-  pool: PoolRunnerInitializer | undefined,
-  { checkLimitMs = 30_000, ...life }: Partial<WorkerLife> & { readonly checkLimitMs?: number } = {},
-): Promise<PoolChoice> {
+export async function choosePool(project: TestProject): Promise<PoolChoice> {
   const { config } = project;
-  if (pool === undefined) {
+  if (config.pool === cloudflarePool) {
     return {
       kind: 'stock',
-      reason: `the pool ${config.pool} cannot keep a worker`,
+      reason: 'a new workerd for each run keeps bindings, storage and global values apart',
       vitest: 'usable',
     };
   }
-  const stock = { pool: config.pool, poolRunner: config.poolRunner };
-  const worker = new KeptWorker(project.vitest, pool, life);
-  const check = await checkKeptWorker(project, worker, checkLimitMs);
-  if (check.kind === 'equal') {
-    return { kind: 'kept', worker, overriddenSettings: config.isolate ? [] : ['isolate'] };
+  if (config.pool !== 'forks') {
+    return {
+      kind: 'stock',
+      reason: `the pool ${config.pool} cannot use the owned fork worker`,
+      vitest: 'usable',
+    };
   }
-  await worker.kill();
-  Object.assign(config, stock);
-  return {
-    kind: 'stock',
-    reason: check.reason,
-    vitest: check.kind === 'stuck' ? 'stuck' : 'usable',
-  };
+  if (process.platform === 'win32' || loadForkAddon() === null) {
+    return {
+      kind: 'stock',
+      reason: 'fork snapshots are unavailable in this environment',
+      vitest: 'usable',
+    };
+  }
+  const distPath = join(vitestDirectory(config.root), 'dist');
+  if (!existsSync(join(distPath, 'worker.js'))) {
+    return {
+      kind: 'stock',
+      reason: 'installed vitest does not export worker.js',
+      vitest: 'usable',
+    };
+  }
+  const pool = new OwnedForkPool(project.vitest);
+  Object.assign(config, { pool: pool.name, poolRunner: pool });
+  return { kind: 'owned-fork', pool };
 }

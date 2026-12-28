@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { PoolWorker, TestProject } from 'vitest/node';
 
 import { list, object, text } from '../../parse.ts';
-import { cloudflarePool } from '../pool/worker-reuse.ts';
+import { cloudflarePool } from '../pool/choose-pool.ts';
 
 function modulesOfWorker(worker: unknown): readonly string[] {
   const { manifest } = object(object(worker, 'an auxiliary Worker')['config'], 'its config');

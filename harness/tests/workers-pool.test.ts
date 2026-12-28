@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 
 import type { BaselineTest, CompletedBaseline, EvidenceOutcome, Reach } from '../protocol.ts';
-import { choosePool, projectPool } from '../stock/pool/choose-pool.ts';
+import { choosePool } from '../stock/pool/choose-pool.ts';
 import { openVitest } from '../stock/instance.ts';
 import { filesBelow, skipWithoutBinary, StockProject } from './stock-lane-project.ts';
 import type { Files, LaneClient } from './stock-lane-project.ts';
@@ -191,10 +191,10 @@ describe('the Cloudflare Workers pool', { skip: skipWithoutBinary, concurrency: 
 
 test('choosePool names the reason for the stock pool of Cloudflare', async (context) => {
   const { root } = new StockProject(context, fixture);
-  const { node, vitest } = await openVitest(root, []);
+  const { vitest } = await openVitest(root, []);
   context.after(() => vitest.close());
   const [project] = vitest.projects;
-  deepEqual(await choosePool(project!, projectPool(node, project!)), {
+  deepEqual(await choosePool(project!), {
     kind: 'stock',
     reason: 'a new workerd for each run keeps bindings, storage and global values apart',
     vitest: 'usable',

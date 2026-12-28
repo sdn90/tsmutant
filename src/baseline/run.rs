@@ -56,6 +56,8 @@ pub struct CompletedRun {
     pub processor_use: ProcessorUse,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unrepeatable_tests: BTreeSet<TestName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_order: Vec<TestName>,
     skipped: BTreeSet<TestName>,
     concurrent_groups: Vec<Vec<TestName>>,
     outside_wall: Duration,
@@ -81,6 +83,7 @@ impl CompletedRun {
         let mut tests = BTreeMap::new();
         let mut known_failures = KnownFailures::new();
         let mut skipped = BTreeSet::new();
+        let mut test_order = Vec::new();
         for test in results {
             match test.result {
                 BaselineTestResult::Skipped => {
@@ -88,6 +91,7 @@ impl CompletedRun {
                 }
                 BaselineTestResult::Passed { wall_ms, reach } => {
                     let wall = milliseconds(wall_ms);
+                    test_order.push(test.id.clone());
                     tests.insert(test.id, MeasuredTest { reach, wall });
                 }
                 BaselineTestResult::Failed {
@@ -107,6 +111,7 @@ impl CompletedRun {
                     reach,
                 } => {
                     let wall = milliseconds(wall_ms);
+                    test_order.push(test.id.clone());
                     known_failures.insert(test.id.clone(), message);
                     tests.insert(test.id, MeasuredTest { reach, wall });
                 }
@@ -127,6 +132,7 @@ impl CompletedRun {
                 idle: milliseconds(reply.idle_ms),
             },
             unrepeatable_tests: BTreeSet::new(),
+            test_order,
             skipped,
             concurrent_groups,
             outside_wall,
@@ -194,7 +200,32 @@ impl CompletedRun {
         self.outside_tests.is_same_path_as(&other.outside_tests)
             && self.skipped == other.skipped
             && self.concurrent_groups == other.concurrent_groups
+            && self.test_order == other.test_order
             && self.tests.keys().eq(other.tests.keys())
+    }
+
+    pub fn first_test_reaching(&self, mutant: MutantId) -> Option<&TestName> {
+        let id = mutant.0;
+        if self.test_order.is_empty()
+            || self.has_concurrent_groups()
+            || self.outside_tests.reached.contains(&id)
+            || self.outside_tests.differing.contains(&id)
+            || self.outside_tests.deferred.contains(&id)
+        {
+            return None;
+        }
+        self.test_order.iter().find(|name| {
+            self.unrepeatable_tests.contains(*name)
+                || self.tests.get(*name).is_some_and(|test| {
+                    test.reach.reached.contains(&id)
+                        || test.reach.differing.contains(&id)
+                        || test.reach.deferred.contains(&id)
+                })
+        })
+    }
+
+    pub fn test_order_index(&self, test: &TestName) -> Option<usize> {
+        self.test_order.iter().position(|name| name == test)
     }
 
     pub fn unrepeatable_tests_against(&self, other: &Self) -> BTreeSet<TestName> {

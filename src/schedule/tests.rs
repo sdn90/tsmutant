@@ -943,3 +943,167 @@ rl.on('line', async (line) => {
         "{total_worker_ms} < {visit0_elapsed_ms}"
     );
 }
+
+#[test]
+fn after_whole_visit_closes_on_failure_and_satisfies_both_keys_on_pass() {
+    let files = BTreeMap::from([(TestFileId(0), measured(&[("a", 1, 10), ("b", 1, 10)], 1))]);
+    let runs = plan_runs(
+        MUTANT,
+        &needed([(0, subset("a"))]),
+        &files,
+        &StockFiles::from_iter([(TestFileId(0), StockReason::Chosen)]),
+        &RelevanceOfStockFiles::default(),
+    );
+    let open = OpenMutant::new(MUTANT, runs).unwrap();
+    assert!(open.is_promotable_to_whole());
+
+    let MutantWork::Closed(passed) = open.after_whole_visit(RunEnd::Outcome(EvidenceOutcome::Passed))
+    else {
+        panic!("expected closed on pass");
+    };
+    assert_eq!(passed.detection, None);
+    let cov = Coverage::Needed(needed([(0, subset("a"))]));
+    assert_eq!(status(&passed.evidence, MUTANT, &cov, None, false), Status::Survived);
+
+    let runs = plan_runs(
+        MUTANT,
+        &needed([(0, subset("a"))]),
+        &files,
+        &StockFiles::from_iter([(TestFileId(0), StockReason::Chosen)]),
+        &RelevanceOfStockFiles::default(),
+    );
+    let open = OpenMutant::new(MUTANT, runs).unwrap();
+    let MutantWork::Closed(failed) = open.after_whole_visit(RunEnd::Outcome(EvidenceOutcome::Failed {
+        test: Some("b".into()),
+        message: "boom".into(),
+    })) else {
+        panic!("expected direct whole close without suspected check");
+    };
+    assert!(matches!(failed.detection, Some(Detection::Failure { .. })));
+    assert!(matches!(
+        status(&failed.evidence, MUTANT, &cov, None, false),
+        Status::Killed { witness } if witness.selection == Whole
+    ));
+}
+
+#[test]
+fn multi_pass_scheduling_batches_post_fast_stock_runs_into_visit() {
+    let dir = TempDir::new().unwrap();
+    let commands_log = dir.path().join("commands.jsonl");
+    let worker_script = dir.path().join("fake-worker.mjs");
+    fs::write(
+        &worker_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import {{ connect }} from 'node:net';
+import {{ createInterface }} from 'node:readline';
+const logPath = {log:?};
+const port = process.argv.find((option) => option.startsWith('--port=')).slice(7);
+const socket = connect(Number(port), '127.0.0.1');
+socket.write('{{ "kind": "ready" }}\n');
+for await (const line of createInterface({{ input: socket }})) {{
+  const cmd = JSON.parse(line);
+  fs.appendFileSync(logPath, JSON.stringify({{ kind: cmd.kind, file: cmd.file, count: cmd.trials?.length ?? 1, startBefores: cmd.trials?.map((t) => t.startBefore ?? null) ?? [] }}) + '\n');
+  if (cmd.kind === 'evidence') {{
+    socket.write(JSON.stringify({{
+      kind: 'evidence',
+      request: cmd.request,
+      outcome: {{ kind: 'passed' }},
+      steps: 1,
+      timers: 0,
+      cpuMs: 1.0,
+      idleMs: 0.0,
+      loadMs: 1.0,
+      wallMs: 2.0,
+      process: {{ kind: 'clean' }},
+    }}) + '\n');
+  }} else if (cmd.kind === 'visit') {{
+    socket.write(JSON.stringify({{
+      kind: 'visit',
+      request: cmd.request,
+      trials: cmd.trials.map((trial) => ({{
+        mutant: trial.mutant,
+        outcome: {{ kind: 'passed' }},
+        steps: 5,
+        wallMs: 2.0,
+      }})),
+      cpuMs: 2.0,
+      idleMs: 0.0,
+      loadMs: 1.0,
+      wallMs: 6.0,
+      process: {{ kind: 'clean' }},
+    }}) + '\n');
+  }}
+}}
+"#,
+            log = commands_log.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mut pool = WorkerPool::new(NonZeroUsize::MIN, dir.path());
+    pool.add_run_loop(WorkerLaunch {
+        program: worker_script.clone(),
+        build: dir.path().to_path_buf(),
+        kind: WorkerKind::Fast {
+            settings: dir.path().to_path_buf(),
+        },
+    });
+    pool.add_run_loop(WorkerLaunch {
+        program: worker_script,
+        build: dir.path().to_path_buf(),
+        kind: WorkerKind::Stock {
+            instrumented_source: dir.path().to_path_buf(),
+        },
+    });
+
+    let measured = BTreeMap::from([
+        (TestFileId(0), measured_with_reach(&[1, 2, 3], &[("fast-a", 1, 10, 0)], 1)),
+        (TestFileId(1), measured_with_reach(&[1, 2, 3], &[("first", 1, 10, 0), ("second", 1, 10, 0)], 1)),
+    ]);
+    let stock = StockFiles::from_iter([(TestFileId(1), StockReason::Chosen)]);
+    let mut coverage = BTreeMap::new();
+    for id in 1..=3 {
+        coverage.insert(
+            MutantId(NonZeroU32::new(id).unwrap()),
+            Coverage::Needed(needed([
+                (0, CoveringSet::Whole),
+                (1, CoveringSet::Subset(vec!["second".into()])),
+            ])),
+        );
+    }
+
+    let finished = run_mutants(
+        &mut pool,
+        &coverage,
+        &measured,
+        &stock,
+        &RelevanceOfStockFiles::default(),
+        &RunOutcomes::default(),
+        RunTrace::default(),
+    )
+    .unwrap();
+    assert_eq!(finished.mutants.len(), 3);
+
+    let commands: Vec<Value> = fs::read_to_string(&commands_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let stock_visits: Vec<_> = commands
+        .iter()
+        .filter(|cmd| cmd["kind"] == "visit" && cmd["file"] == 1)
+        .collect();
+    let stock_singles: Vec<_> = commands
+        .iter()
+        .filter(|cmd| cmd["kind"] == "evidence" && cmd["file"] == 1)
+        .collect();
+    assert_eq!(stock_visits.len(), 1);
+    assert_eq!(stock_visits[0]["count"], 3);
+    assert_eq!(
+        stock_visits[0]["startBefores"],
+        json!(["first", "first", "first"])
+    );
+    assert_eq!(stock_singles.len(), 0);
+}

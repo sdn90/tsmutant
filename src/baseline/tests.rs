@@ -11,7 +11,7 @@ use crate::baseline::run::{CompletedRun, ExclusionReason};
 use crate::baseline::time_sensitivity::TimeSensitivity;
 use crate::modules::manifest::{Manifest, MutantRange};
 use crate::mutants::id::MutantId;
-use crate::suite::file::TestFileId;
+use crate::suite::file::{TestFileId, TestName};
 use crate::verdict::{Coverage, CoveringSet, NeededFiles};
 use crate::workers::protocol::{BaselineReply, Reach};
 
@@ -627,4 +627,65 @@ fn costly_subsets_collapse_to_whole_while_cheap_and_reaching_only_stay() {
     assert_eq!(covering(1, 2), CoveringSet::Subset(vec!["a".into()]));
     assert_eq!(covering(1, 3), CoveringSet::Subset(vec!["a".into()]));
     assert_eq!(covering(2, 0), CoveringSet::ReachingOnly(vec!["a".into()]));
+}
+
+#[test]
+fn first_test_reaching_uses_execution_order_and_respects_outside_and_concurrency() {
+    let first_run = run_of(
+        &[
+            passed("z-first", &[1], &[1]),
+            passed("a-second", &[1, 2], &[1, 2]),
+        ],
+        &outside(&[3], &[3]),
+    );
+    assert_eq!(
+        first_run.test_order,
+        vec![TestName::from("z-first"), TestName::from("a-second")]
+    );
+    assert_eq!(
+        first_run.first_test_reaching(mutant(1)),
+        Some(&TestName::from("z-first"))
+    );
+    assert_eq!(
+        first_run.first_test_reaching(mutant(2)),
+        Some(&TestName::from("a-second"))
+    );
+    assert_eq!(first_run.first_test_reaching(mutant(3)), None);
+
+    let reordered = run_of(
+        &[
+            passed("a-second", &[1, 2], &[1, 2]),
+            passed("z-first", &[1], &[1]),
+        ],
+        &outside(&[3], &[3]),
+    );
+    assert!(!first_run.has_same_structure_as(&reordered));
+
+    let concurrent = CompletedRun::from_reply(reply(
+        &json!({
+            "kind": "completed",
+            "tests": [passed("z-first", &[1], &[1]), passed("a-second", &[2], &[2])],
+            "outsideTests": outside(&[], &[]),
+            "concurrentGroups": [["z-first", "a-second"]],
+            "fileErrors": [],
+        }),
+        1.0,
+        1.0,
+    ))
+    .unwrap();
+    assert_eq!(concurrent.first_test_reaching(mutant(1)), None);
+
+    let unrepeatable_first = run_of(
+        &[passed("z-first", &[], &[]), passed("a-second", &[2], &[2])],
+        &outside(&[], &[]),
+    );
+    let unrepeatable_second = run_of(
+        &[passed("z-first", &[9], &[9]), passed("a-second", &[2], &[2])],
+        &outside(&[], &[]),
+    );
+    let measured = MeasuredFile::from_two_runs(unrepeatable_first, &unrepeatable_second).unwrap();
+    assert_eq!(
+        measured.visit_start_before(mutant(2)),
+        Some(&TestName::from("z-first"))
+    );
 }

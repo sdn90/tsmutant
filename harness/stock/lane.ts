@@ -235,10 +235,8 @@ export class StockLane {
         isLastProject: true,
         observer: this.#observerOf(project!),
       };
-      const totalLimitMs = command.trials.reduce(
-        (sum, trial) => sum + trial.wallClockLimitMs,
-        loadGraceMs,
-      );
+      const sumLimits = command.trials.reduce((sum, trial) => sum + trial.wallClockLimitMs, 0);
+      const totalLimitMs = Math.max(30_000, sumLimits * 2 + loadGraceMs);
       const laneCpu = process.cpuUsage();
       const run = await instance.run(project!, testFile, plan, {
         loadMs: totalLimitMs,

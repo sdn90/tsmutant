@@ -43,6 +43,8 @@ pub struct BatchMutant<'c> {
 #[serde(rename_all = "camelCase")]
 pub struct VisitTrial<'c> {
     pub mutant: NonZeroU32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_before: Option<&'c TestName>,
     pub selection: TestSelection<'c>,
     pub step_budget: &'c CountsByTest,
     pub wall_clock_limit_ms: u64,
