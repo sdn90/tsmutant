@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use tempfile::TempDir;
 
 use crate::cache::digest::Digest;
-use crate::cache::inputs::packages_visible_from;
+use crate::cache::inputs::{environment_digest, packages_visible_from};
 use crate::cache::key::{FileKeys, KeyInputs};
 use crate::cache::node_files::refuse_files_that_node_loads;
 use crate::cache::outcomes::RunOutcomes;
@@ -572,6 +572,25 @@ fn only_a_variable_that_can_make_node_load_an_unknown_file_is_refused() {
     ] {
         assert!(refused(name, value), "{name}={value}");
     }
+}
+
+#[test]
+fn environment_digest_ignores_previous_command_and_tracks_order_and_shlvl() {
+    let digest = |vars: &[(&str, &str)]| {
+        environment_digest(
+            vars.iter()
+                .map(|&(name, value)| (name.into(), value.into())),
+        )
+    };
+    let with_a = digest(&[("_", "a"), ("SHLVL", "3"), ("A", "1"), ("B", "2")]);
+    let with_b = digest(&[("_", "b"), ("SHLVL", "3"), ("A", "1"), ("B", "2")]);
+    let without = digest(&[("SHLVL", "3"), ("A", "1"), ("B", "2")]);
+    assert_eq!(with_a, with_b);
+    assert_eq!(with_a, without);
+    let swapped = digest(&[("_", "a"), ("SHLVL", "3"), ("B", "2"), ("A", "1")]);
+    assert_ne!(with_a, swapped);
+    let other_level = digest(&[("_", "a"), ("SHLVL", "4"), ("A", "1"), ("B", "2")]);
+    assert_ne!(with_a, other_level);
 }
 
 #[test]

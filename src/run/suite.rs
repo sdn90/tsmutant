@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::baseline::file::Baseline;
+use crate::baseline::file::{Baseline, MeasuredFile};
 use crate::baseline::imports::{
     MutantsInImports, files_with_unnamed_imports, mutants_in_imports, mutants_in_loaded_modules,
 };
@@ -271,15 +271,27 @@ impl MeasuredSuite<'_> {
         let stock_written = stock.map_or(Ok(()), |cache| {
             cache.save(|_| &self.baseline, &self.known, new)
         });
+        let (refused_files, refusals) = self.refusals();
+        let unrepeatable_files = self
+            .baseline
+            .measured
+            .iter()
+            .filter(|(file, measured)| {
+                !refused_files.contains(file)
+                    && !self.baseline.interrupted.contains(file)
+                    && matches!(measured, MeasuredFile::Unrepeatable { .. })
+            })
+            .count();
         CacheUse {
             reused_files: self.reused_files,
             files: self.files(),
-            refusals: self.refusals(),
+            refusals,
+            unrepeatable_files,
             written: fast_written.and(stock_written),
         }
     }
 
-    fn refusals(&self) -> BTreeMap<Refusal, usize> {
+    fn refusals(&self) -> (BTreeSet<TestFileId>, BTreeMap<Refusal, usize>) {
         let of = |cache: &Option<ResultCache<'_>>| -> Vec<(TestFileId, Refusal)> {
             let refusals = cache.iter().flat_map(ResultCache::refusals);
             refusals
@@ -288,11 +300,13 @@ impl MeasuredSuite<'_> {
         };
         let mut in_fast = of(&self.fast_cache);
         in_fast.retain(|&(file, _)| !self.refused_by_fast.has(file));
+        let mut refused_files = BTreeSet::new();
         let mut refusals = BTreeMap::new();
-        for (_, refusal) in in_fast.into_iter().chain(of(&self.stock_cache)) {
+        for (file, refusal) in in_fast.into_iter().chain(of(&self.stock_cache)) {
+            refused_files.insert(file);
             *refusals.entry(refusal).or_default() += 1;
         }
-        refusals
+        (refused_files, refusals)
     }
 }
 

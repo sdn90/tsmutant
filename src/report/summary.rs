@@ -16,6 +16,7 @@ pub struct CacheUse {
     pub reused_files: usize,
     pub files: usize,
     pub refusals: BTreeMap<Refusal, usize>,
+    pub unrepeatable_files: usize,
     pub written: io::Result<()>,
 }
 
@@ -120,6 +121,7 @@ impl Summary<'_> {
             reused_files,
             files,
             refusals,
+            unrepeatable_files,
             written,
         }) = self.cache
         else {
@@ -132,6 +134,12 @@ impl Summary<'_> {
         )?;
         for (refusal, files) in refusals {
             writeln!(out, "  {files} test files are not in the cache: {refusal}")?;
+        }
+        if *unrepeatable_files > 0 {
+            writeln!(
+                out,
+                "  {unrepeatable_files} test files are not in the cache: baseline runs did not repeat"
+            )?;
         }
         if let Err(error) = written {
             writeln!(out, "  cannot write the cache: {error}")?;

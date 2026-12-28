@@ -27,6 +27,7 @@ const INSTALLED_VERSIONS: [&str; 10] = [
     "node_modules/.yarn-integrity",
     "node_modules/.modules.yaml",
 ];
+const PREVIOUS_COMMAND_VARIABLE: &str = "_";
 const SHELL_SESSION_VARIABLES: [&str; 11] = [
     "_",
     "SHLVL",
@@ -87,7 +88,14 @@ pub fn packages_visible_from(place: &Path) -> Result<Digest, Refusal> {
 }
 
 pub fn environment_in_order() -> Digest {
-    variables(env::vars_os())
+    environment_digest(env::vars_os())
+}
+
+pub fn environment_digest(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Digest {
+    variables(
+        vars.into_iter()
+            .filter(|(name, _)| name != PREVIOUS_COMMAND_VARIABLE),
+    )
 }
 
 pub fn environment_without_shell_session() -> Digest {
