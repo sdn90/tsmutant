@@ -226,6 +226,29 @@ fn only_a_file_that_imports_a_package_depends_on_all_project_files() {
 }
 
 #[test]
+fn a_file_that_only_imports_vite_plus_test_stays_in_module_surroundings() {
+    let project = Files::new(&[
+        (
+            "node_modules/vite-plus/package.json",
+            r#"{"name":"vite-plus","exports":{"./test":"./test.js"}}"#,
+        ),
+        (
+            "node_modules/vite-plus/test.js",
+            "export const it = () => {};",
+        ),
+        (
+            "src/a.spec.ts",
+            "import { it } from 'vite-plus/test'; import './mutated'; it;",
+        ),
+    ]);
+    let before = project.keys();
+    assert!(before[&TestFileId(0)].is_ok());
+    project.write("data/input.txt", "new");
+    let after = project.keys();
+    assert_eq!(after[&TestFileId(0)], before[&TestFileId(0)]);
+}
+
+#[test]
 fn equal_inputs_have_a_different_key_in_each_run_loop() {
     let project = Files::new(&[
         ("node_modules/tool/index.js", "export default 1;"),

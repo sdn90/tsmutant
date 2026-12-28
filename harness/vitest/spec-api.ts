@@ -55,7 +55,8 @@ const globalApiNames = [
   'onTestFinished',
   'onTestFailed',
 ] as const;
-const replacedByHarness = /^(vitest\/|@vitest\/runner(\/|$))/;
+const vitestSpecifiers = new Set(['vitest', 'vite-plus/test']);
+const replacedByHarness = /^(?:vitest\/|@vitest\/runner(?:\/|$)|vite-plus\/test\/)/;
 
 export function createSpecApi(vitest: ProjectVitest, session: SpecSession): SpecApi {
   const { index, runner } = vitest;
@@ -156,7 +157,7 @@ export function createSpecApi(vitest: ProjectVitest, session: SpecSession): Spec
 
   return {
     harnessModule(specifier) {
-      if (specifier === 'vitest') return vitestModule;
+      if (vitestSpecifiers.has(specifier)) return vitestModule;
       if (replacedByHarness.test(specifier)) return session.unsupported(`import of ${specifier}`);
       return undefined;
     },

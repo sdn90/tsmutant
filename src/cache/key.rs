@@ -18,7 +18,7 @@ use crate::modules::project::{ProjectRoot, is_installed};
 use crate::suite::file::TestFileId;
 use crate::workers::settings::{LoadedModules, StockLoads};
 
-const VITEST: &str = "vitest";
+const VITEST_SPECIFIERS: [&str; 2] = ["vitest", "vite-plus/test"];
 const BUILTINS_INSIDE_THE_PROCESS: [&str; 23] = [
     "assert",
     "assert/strict",
@@ -328,7 +328,7 @@ pub fn surroundings(closure: &ImportClosure, graph: &ModuleGraph) -> Result<Surr
                     if !is_installed(path) {
                         return Err(Refusal::LinkedPackage(path.clone()));
                     }
-                    uses_package |= dependency.specifier != VITEST;
+                    uses_package |= !VITEST_SPECIFIERS.contains(&dependency.specifier.as_str());
                 }
                 DependencyTarget::Module(_) | DependencyTarget::Unsupported(_) => {}
             }

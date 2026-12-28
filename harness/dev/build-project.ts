@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { moduleRunnerTransformSync, transformSync } from 'oxc-transform';
 
 import type { Dependency } from '../build/manifest.ts';
+import { vitestDirectory } from '../vitest/location.ts';
 
 const isFile = (path: string): boolean => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 
@@ -29,8 +30,8 @@ function resolveDependency(specifier: string, importer: string): Dependency {
     return { kind: 'module', specifier, module: resolveFile(specifier, importer) };
   }
   const requireFromImporter = createRequire(importer);
-  if (specifier === 'vitest') {
-    const directory = dirname(requireFromImporter.resolve('vitest/package.json'));
+  if (specifier === 'vitest' || specifier === 'vite-plus/test') {
+    const directory = vitestDirectory(dirname(importer));
     return { kind: 'external', specifier, path: join(directory, 'dist/index.js') };
   }
   const path = requireFromImporter.resolve(specifier);

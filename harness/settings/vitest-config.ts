@@ -15,6 +15,15 @@ type VitestConfig = Awaited<ReturnType<VitestNode['resolveConfig']>>['vitestConf
 
 const supportedMajorVersions = new Set([4, 5]);
 const configReader = 'tsmutant:config-reader';
+const vitePlusPlugins = new Set([
+  'vite-plus:vitest-resolver',
+  'vite-plus:auto-inline-matcher-deps',
+  'vite-plus:coverage-version-guard',
+  'vite-plus:vitest-cache-paths',
+]);
+
+const isBuiltInPlugin = (name: string): boolean =>
+  name === configReader || /^vitest(?::|$)/.test(name) || vitePlusPlugins.has(name);
 
 interface ModuleAlias {
   readonly find: string;
@@ -125,7 +134,7 @@ async function settingsOfVitePipeline(config: UserConfig): Promise<readonly stri
   ] as const;
   return [
     ...plugins
-      .filter((name) => name !== configReader && !/^vitest(?::|$)/.test(name))
+      .filter((name) => !isBuiltInPlugin(name))
       .map((name) => `plugin ${name}`),
     ...resolveSettings,
     ...(needsVite(config.test?.alias) ? ['test.alias'] : []),

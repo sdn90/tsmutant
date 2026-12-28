@@ -20,8 +20,11 @@ use crate::oracle::workspace::Workspace;
 pub mod outcome;
 pub mod progress;
 
+const VITEST_DIRECTORY: &str = "vitest";
+const VITE_PLUS_DIRECTORY: &str = "vite-plus";
+const PACKAGE_FILE: &str = "package.json";
+const ENTRY_FILE: &str = "vitest.mjs";
 const PACKAGE: &str = "vitest/package.json";
-const ENTRY: &str = "vitest/vitest.mjs";
 const REPORT: &str = "report.json";
 const PROGRESS: &str = "progress.jsonl";
 const PROGRESS_REPORTER: &str = "progress_reporter.mjs";
@@ -32,6 +35,7 @@ const ERROR_TEXT_CHARACTERS: usize = 2000;
 
 pub struct Vitest {
     pub version: String,
+    entry: PathBuf,
     limit: Duration,
     workers: NonZeroUsize,
     interrupt: Interrupt,
@@ -54,12 +58,13 @@ impl Vitest {
         workers: NonZeroUsize,
         interrupt: Interrupt,
     ) -> Result<Self, OracleError> {
-        let path = root.path().join(DEPENDENCY_DIRECTORY).join(PACKAGE);
+        let (path, entry) = resolve_vitest_files(root.path());
         let text = fs::read(&path).map_err(|error| OracleError::file(&path, error))?;
         let package: Package =
             serde_json::from_slice(&text).map_err(|error| OracleError::json(&path, error))?;
         Ok(Self {
             version: package.version,
+            entry,
             limit,
             workers,
             interrupt,
@@ -131,7 +136,7 @@ impl Vitest {
         let errors = File::create(&errors).map_err(|error| OracleError::file(&errors, error))?;
         let mut command = Command::new(NODE);
         command
-            .arg(workspace.root().join(DEPENDENCY_DIRECTORY).join(ENTRY))
+            .arg(workspace.root().join(&self.entry))
             .args(arguments)
             .current_dir(workspace.root())
             .stdin(Stdio::null())
@@ -151,6 +156,55 @@ impl Vitest {
             Some(_) => ProcessEnd::Failed,
         })
     }
+}
+
+fn resolve_vitest_files(root: &Path) -> (PathBuf, PathBuf) {
+    let direct = root.join(DEPENDENCY_DIRECTORY).join(VITEST_DIRECTORY);
+    if has_vitest_files(&direct) {
+        return vitest_files_in(root, &direct);
+    }
+    let vite_plus = root.join(DEPENDENCY_DIRECTORY).join(VITE_PLUS_DIRECTORY);
+    if let Ok(canonical) = fs::canonicalize(&vite_plus)
+        && let Some(found) = vitest_dir_near_vite_plus(&canonical)
+    {
+        return vitest_files_in(root, &found);
+    }
+    let missing_package = root.join(DEPENDENCY_DIRECTORY).join(PACKAGE);
+    let missing_entry = Path::new(DEPENDENCY_DIRECTORY)
+        .join(VITEST_DIRECTORY)
+        .join(ENTRY_FILE);
+    (missing_package, missing_entry)
+}
+
+fn vitest_dir_near_vite_plus(vite_plus: &Path) -> Option<PathBuf> {
+    let sibling = vite_plus
+        .parent()
+        .map(|parent| parent.join(VITEST_DIRECTORY));
+    let nested = Some(vite_plus.join(DEPENDENCY_DIRECTORY).join(VITEST_DIRECTORY));
+    let ancestors = vite_plus
+        .ancestors()
+        .skip(1)
+        .map(|ancestor| ancestor.join(DEPENDENCY_DIRECTORY).join(VITEST_DIRECTORY));
+    sibling
+        .into_iter()
+        .chain(nested)
+        .chain(ancestors)
+        .find_map(|directory| {
+            has_vitest_files(&directory).then(|| fs::canonicalize(&directory).unwrap_or(directory))
+        })
+}
+
+fn has_vitest_files(directory: &Path) -> bool {
+    directory.join(PACKAGE_FILE).is_file() && directory.join(ENTRY_FILE).is_file()
+}
+
+fn vitest_files_in(root: &Path, directory: &Path) -> (PathBuf, PathBuf) {
+    let package = directory.join(PACKAGE_FILE);
+    let entry_path = directory.join(ENTRY_FILE);
+    let entry = entry_path
+        .strip_prefix(root)
+        .map_or_else(|_| entry_path.clone(), Path::to_path_buf);
+    (package, entry)
 }
 
 fn read_report(path: &Path) -> Result<Option<JsonReport>, OracleError> {
@@ -186,4 +240,63 @@ fn error_text(workspace: &Workspace<'_>) -> String {
     let errors = fs::read(workspace.scratch_directory().join(ERRORS)).unwrap_or_default();
     let text = String::from_utf8_lossy(&errors);
     text.trim().chars().take(ERROR_TEXT_CHARACTERS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::resolve_vitest_files;
+
+    fn write_vitest(directory: &Path) {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("package.json"), r#"{"version":"5.1.0"}"#).unwrap();
+        fs::write(directory.join("vitest.mjs"), "").unwrap();
+    }
+
+    #[test]
+    fn resolves_vitest_via_pnpm_vite_plus_symlink() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let vite_plus = root.join("node_modules/.pnpm/vite-plus@1.0.0/node_modules/vite-plus");
+        let vitest = root.join("node_modules/.pnpm/vitest@5.1.0/node_modules/vitest");
+        fs::create_dir_all(&vite_plus).unwrap();
+        write_vitest(&vitest);
+        symlink(
+            "../../vitest@5.1.0/node_modules/vitest",
+            root.join("node_modules/.pnpm/vite-plus@1.0.0/node_modules/vitest"),
+        )
+        .unwrap();
+        symlink(
+            ".pnpm/vite-plus@1.0.0/node_modules/vite-plus",
+            root.join("node_modules/vite-plus"),
+        )
+        .unwrap();
+
+        let (package, entry) = resolve_vitest_files(&root);
+        assert_eq!(package, vitest.join("package.json"));
+        assert_eq!(
+            entry,
+            Path::new("node_modules/.pnpm/vitest@5.1.0/node_modules/vitest/vitest.mjs")
+        );
+    }
+
+    #[test]
+    fn resolves_nested_vitest_under_vite_plus() {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let vitest = root.join("node_modules/vite-plus/node_modules/vitest");
+        write_vitest(&vitest);
+
+        let (package, entry) = resolve_vitest_files(&root);
+        assert_eq!(package, vitest.join("package.json"));
+        assert_eq!(
+            entry,
+            Path::new("node_modules/vite-plus/node_modules/vitest/vitest.mjs")
+        );
+    }
 }
