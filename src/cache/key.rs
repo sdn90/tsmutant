@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use rayon::prelude::*;
 
@@ -11,49 +13,18 @@ use crate::cache::refusal::Refusal;
 use crate::cache::setup_files::{SetupFileResult, SetupFiles, read_setup_files};
 use crate::modules::build::ProjectBuild;
 use crate::modules::closure::ImportClosure;
+use crate::modules::discovery::entries_below;
 use crate::modules::graph::{GraphModule, ModuleContent, ModuleGraph};
 use crate::modules::javascript::UnusedImports;
 use crate::modules::manifest::{DependencyTarget, ModuleId};
 use crate::modules::project::{ProjectRoot, is_installed};
 use crate::suite::file::TestFileId;
+use crate::workers::protocol::ObservedInputs;
 use crate::workers::settings::{LoadedModules, StockLoads};
-
-const VITEST_SPECIFIERS: [&str; 2] = ["vitest", "vite-plus/test"];
-const BUILTINS_INSIDE_THE_PROCESS: [&str; 23] = [
-    "assert",
-    "assert/strict",
-    "async_hooks",
-    "buffer",
-    "console",
-    "crypto",
-    "diagnostics_channel",
-    "events",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "punycode",
-    "querystring",
-    "stream",
-    "stream/promises",
-    "stream/web",
-    "string_decoder",
-    "timers",
-    "timers/promises",
-    "url",
-    "util",
-    "vm",
-];
-const PROCESS_BUILTIN: &str = "process";
 
 pub type FileKeys = BTreeMap<TestFileId, Result<Digest, Refusal>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Surroundings {
-    Modules,
-    Environment,
-    Project,
-}
+pub type ProjectEntries = OnceLock<Result<Digest, Refusal>>;
 
 pub struct KeyInputs<'r> {
     project: &'r ProjectRoot,
@@ -70,8 +41,6 @@ pub struct KeyInputs<'r> {
 
 struct SharedDigests<'r> {
     common: Digest,
-    environment: Digest,
-    project_entries: Result<Digest, Refusal>,
     packages: BTreeMap<&'r Path, Result<Digest, Refusal>>,
 }
 
@@ -112,44 +81,30 @@ impl<'r> KeyInputs<'r> {
     }
 
     pub fn read(&self) -> FileKeys {
-        let surroundings: BTreeMap<_, _> = self
-            .files
-            .iter()
-            .map(|&file| (file, self.surroundings_of(file)))
-            .collect();
-        let needs_project_entries = surroundings
-            .values()
-            .any(|needed| *needed == Ok(Surroundings::Project));
-        let shared = self.shared_digests(needs_project_entries);
-        surroundings
-            .into_par_iter()
-            .map(|(file, needed)| {
-                let key = match (&shared, needed) {
-                    (_, Err(refusal)) => Err(refusal),
-                    (Err(refusal), _) => Err(refusal.clone()),
-                    (Ok(shared), Ok(needed)) => self.file_key(file, needed, shared),
-                };
+        let shared = self.shared_digests();
+        self.files
+            .par_iter()
+            .map(|&file| {
+                let key = self
+                    .refuse(file)
+                    .and_then(|()| self.base_key(file, shared.as_ref().map_err(Refusal::clone)?));
                 (file, key)
             })
             .collect()
     }
 
-    fn shared_digests(&self, needs_project_entries: bool) -> Result<SharedDigests<'_>, Refusal> {
+    fn shared_digests(&self) -> Result<SharedDigests<'_>, Refusal> {
         refuse_files_that_node_loads(self.project.path(), env::vars_os())?;
-        let common = FieldHasher::default()
+        let mut common = FieldHasher::default();
+        common
             .add_digest(self.program_and_settings.clone()?)
             .add_digest(inputs::packages_visible_from(self.project.path())?)
-            .add_digest(inputs::environment_without_shell_session())
-            .finish();
-        let project_entries = if needs_project_entries {
-            inputs::project_entries(self.project, self.store, &self.outputs)
-        } else {
-            Ok(Digest::of(&[]))
-        };
+            .add_digest(inputs::runtime_environment());
+        if self.stock.is_some() {
+            common.add_digest(self.files_that_are_not_modules()?);
+        }
         Ok(SharedDigests {
-            common,
-            environment: inputs::environment_in_order(),
-            project_entries,
+            common: common.finish(),
             packages: self
                 .all_packages()
                 .into_par_iter()
@@ -158,12 +113,23 @@ impl<'r> KeyInputs<'r> {
         })
     }
 
-    fn file_key(
-        &self,
-        file: TestFileId,
-        surroundings: Surroundings,
-        shared: &SharedDigests<'_>,
-    ) -> Result<Digest, Refusal> {
+    fn files_that_are_not_modules(&self) -> Result<Digest, Refusal> {
+        let of_setup_files = self.setup_files.values().flatten();
+        let modules: BTreeSet<_> = of_setup_files
+            .flat_map(|setup_file| &setup_file.closure.modules)
+            .chain(self.build.graph.keys())
+            .map(ModuleId::path)
+            .collect();
+        inputs::project_entries(self.project, self.store, |path| {
+            self.is_output(path) || modules.contains(path)
+        })
+    }
+
+    fn is_output(&self, path: &Path) -> bool {
+        self.outputs.iter().any(|output| output == path)
+    }
+
+    fn base_key(&self, file: TestFileId, shared: &SharedDigests<'_>) -> Result<Digest, Refusal> {
         let test_file = self.module_of(file).path();
         let mut key = FieldHasher::default();
         key.add_digest(shared.common)
@@ -172,14 +138,6 @@ impl<'r> KeyInputs<'r> {
         match inputs::optional_file(&snapshot_of(test_file))? {
             Some(snapshot) => key.add("snapshot").add(snapshot),
             None => key.add("no snapshot"),
-        };
-        match surroundings {
-            Surroundings::Modules => key.add("modules"),
-            Surroundings::Environment => key.add("environment").add_digest(shared.environment),
-            Surroundings::Project => key
-                .add("project")
-                .add_digest(shared.environment)
-                .add_digest(shared.project_entries.clone()?),
         };
         for module in &self.import_closure(file).modules {
             key.add_digest(self.modules[module]);
@@ -197,10 +155,45 @@ impl<'r> KeyInputs<'r> {
         Ok(key.finish())
     }
 
-    fn surroundings_of(&self, file: TestFileId) -> Result<Surroundings, Refusal> {
-        let needed = surroundings(self.import_closure(file), &self.build.graph)?;
+    pub fn observed_digest(
+        &self,
+        observed: &ObservedInputs,
+        project_entries: &ProjectEntries,
+    ) -> Result<Digest, Refusal> {
+        if let Some(effect) = &observed.external_effect {
+            return Err(Refusal::ExternalEffect(effect.clone()));
+        }
+        let mut digest = FieldHasher::default();
+        digest.add_digest(inputs::observed_env_digest(observed, inputs::variable));
+        for path in &observed.fs_reads {
+            digest
+                .add(path)
+                .add_digest(inputs::observed_path_digest(self.project, path)?);
+        }
+        if observed.loaded_native_addon {
+            let entries = project_entries.get_or_init(|| {
+                inputs::project_entries(self.project, self.store, |path| self.is_output(path))
+            });
+            digest.add("native addon").add_digest(entries.clone()?);
+        }
+        Ok(digest.finish())
+    }
+
+    pub fn has_changed_since(&self, time: SystemTime, observed: &ObservedInputs) -> bool {
+        let is_newer = |path: &Path| inputs::has_changed_since(path, time);
+        let mut reads = observed.fs_reads.iter();
+        reads.any(|path| is_newer(&self.project.path().join(path)))
+            || observed.loaded_native_addon
+                && entries_below(self.project.path(), Some(self.store)).is_ok_and(|entries| {
+                    let mut paths = entries.iter().map(|entry| entry.path.as_path());
+                    paths.any(|path| !self.is_output(path) && is_newer(path))
+                })
+    }
+
+    fn refuse(&self, file: TestFileId) -> Result<(), Refusal> {
+        refuse_unknown_modules(self.import_closure(file), &self.build.graph)?;
         let Some(stock) = &self.stock else {
-            return Ok(needed);
+            return Ok(());
         };
         if stock.has_global_setup {
             return Err(Refusal::GlobalSetup);
@@ -210,9 +203,7 @@ impl<'r> KeyInputs<'r> {
         }
         let closure = self.closure_with_setup_files(file);
         match self.loaded_by_vitest(file) {
-            Some(modules) if modules.iter().all(|id| closure.modules.contains(id)) => {
-                Ok(Surroundings::Project)
-            }
+            Some(modules) if modules.iter().all(|id| closure.modules.contains(id)) => Ok(()),
             _ => Err(Refusal::ImportOutsideGraph),
         }
     }
@@ -297,50 +288,21 @@ pub fn module_digest(id: &ModuleId, module: &GraphModule, is_mutated: bool) -> D
         .finish()
 }
 
-pub fn surroundings(closure: &ImportClosure, graph: &ModuleGraph) -> Result<Surroundings, Refusal> {
+pub fn refuse_unknown_modules(closure: &ImportClosure, graph: &ModuleGraph) -> Result<(), Refusal> {
     if closure.has_unsupported_import {
         return Err(Refusal::UnsupportedImport);
     }
-    let mut uses_environment = false;
-    let mut uses_package = false;
     for module in closure.modules.iter().map(|id| &graph[id]) {
-        if let ModuleContent::Script(script) = &module.content {
-            let references = &script.references;
-            if references.has_computed_import {
-                return Err(Refusal::ComputedImport);
-            }
-            if let Some(name) = references.name_that_reaches_outside {
-                return Err(Refusal::NameReachesOutside(name));
-            }
-            uses_environment |= references.uses_environment;
+        if let ModuleContent::Script(script) = &module.content
+            && script.references.has_computed_import
+        {
+            return Err(Refusal::ComputedImport);
         }
-        for dependency in module.dependencies() {
-            match &dependency.target {
-                DependencyTarget::Builtin(name) => {
-                    let name = name.strip_prefix("node:").unwrap_or(name);
-                    if name == PROCESS_BUILTIN {
-                        uses_environment = true;
-                    } else if !BUILTINS_INSIDE_THE_PROCESS.contains(&name) {
-                        return Err(Refusal::BuiltinReachesOutside(name.into()));
-                    }
-                }
-                DependencyTarget::External(path) => {
-                    if !is_installed(path) {
-                        return Err(Refusal::LinkedPackage(path.clone()));
-                    }
-                    uses_package |= !VITEST_SPECIFIERS.contains(&dependency.specifier.as_str());
-                }
-                DependencyTarget::Module(_) | DependencyTarget::Unsupported(_) => {}
-            }
+        if let Some(linked) = packages_of(module).find(|path| !is_installed(path)) {
+            return Err(Refusal::LinkedPackage(linked.into()));
         }
     }
-    Ok(if uses_package {
-        Surroundings::Project
-    } else if uses_environment {
-        Surroundings::Environment
-    } else {
-        Surroundings::Modules
-    })
+    Ok(())
 }
 
 pub fn packages_of(module: &GraphModule) -> impl Iterator<Item = &Path> {

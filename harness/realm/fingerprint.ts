@@ -1,3 +1,4 @@
+import { getRawEnv } from '../observe/inputs.ts';
 import { nextEventLoopTurn, now } from './clock.ts';
 
 type Properties = ReadonlyMap<PropertyKey, PropertyDescriptor>;
@@ -43,7 +44,7 @@ function activeResources(): ReadonlyMap<string, number> {
 
 export const takeFingerprint = (): RealmFingerprint => ({
   properties: watchedObjects.map(({ object }) => propertiesOf(object)),
-  environment: { ...process.env },
+  environment: { ...getRawEnv() },
   resources: activeResources(),
 });
 
@@ -95,17 +96,18 @@ function restoreProperties(object: object, before: Properties): PropertyKey[] {
 }
 
 function restoreEnvironment(before: RealmFingerprint['environment']): string[] {
-  const after = { ...process.env };
+  const environment = getRawEnv();
+  const after = { ...environment };
   const changed: string[] = [];
   for (const [name, original] of Object.entries(before)) {
     if (after[name] === original) continue;
     changed.push(name);
-    process.env[name] = original;
+    environment[name] = original;
   }
   for (const name of Object.keys(after)) {
     if (name in before) continue;
     changed.push(name);
-    delete process.env[name];
+    delete environment[name];
   }
   return changed;
 }

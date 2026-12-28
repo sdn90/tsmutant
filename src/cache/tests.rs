@@ -9,8 +9,8 @@ use proptest::prelude::*;
 use tempfile::TempDir;
 
 use crate::cache::digest::Digest;
-use crate::cache::inputs::{environment_digest, packages_visible_from};
-use crate::cache::key::{FileKeys, KeyInputs};
+use crate::cache::inputs::{environment_digest, observed_env_digest, packages_visible_from};
+use crate::cache::key::{FileKeys, KeyInputs, ProjectEntries};
 use crate::cache::node_files::refuse_files_that_node_loads;
 use crate::cache::outcomes::RunOutcomes;
 use crate::cache::refusal::Refusal;
@@ -22,7 +22,7 @@ use crate::modules::project::ProjectRoot;
 use crate::mutants::id::MutantId;
 use crate::schedule::plan::SelectedTests;
 use crate::suite::file::TestFileId;
-use crate::workers::protocol::{EvidenceOutcome, RunLimit};
+use crate::workers::protocol::{EvidenceOutcome, ObservedInputs, RunLimit};
 use crate::workers::settings::{LoadedModules, StockLoads};
 
 struct Files {
@@ -75,6 +75,22 @@ impl Files {
         fast_setup_files: &[&str],
         stock: Option<&StockLoads>,
     ) -> FileKeys {
+        self.with_inputs(mutated, fast_setup_files, stock, |inputs| inputs.read())
+    }
+
+    fn observed(&self, observed: &ObservedInputs) -> Result<Digest, Refusal> {
+        self.with_inputs("src/**", &[], None, |inputs| {
+            inputs.observed_digest(observed, &ProjectEntries::new())
+        })
+    }
+
+    fn with_inputs<T>(
+        &self,
+        mutated: &str,
+        fast_setup_files: &[&str],
+        stock: Option<&StockLoads>,
+        read: impl Fn(&KeyInputs<'_>) -> T,
+    ) -> T {
         let root = ProjectRoot::open(self.directory.path()).unwrap();
         let setup_files = fast_setup_files.iter().map(|name| self.path(name));
         let sources = find_source_files(&root, &[Glob::new(mutated).unwrap()], None)
@@ -91,7 +107,7 @@ impl Files {
             .iter()
             .map(|file| TestFileId(file.id))
             .collect();
-        KeyInputs::new(
+        read(&KeyInputs::new(
             &root,
             &settings,
             &build,
@@ -99,8 +115,7 @@ impl Files {
             vec![],
             files,
             stock.cloned(),
-        )
-        .read()
+        ))
     }
 
     fn refusal(&self) -> Option<Refusal> {
@@ -131,55 +146,19 @@ impl Files {
 }
 
 #[test]
-fn a_test_file_that_can_read_other_data_has_no_key() {
-    let refusal = |spec: &str| Files::new(&[("src/a.spec.ts", spec)]).refusal();
-    let builtin = |name: &str| Some(Refusal::BuiltinReachesOutside(name.into()));
-    let name = |name| Some(Refusal::NameReachesOutside(name));
+fn only_an_import_that_no_static_name_gives_has_no_key() {
     for (spec, expected) in [
         ("import './mutated'; import 'node:path';", None),
-        ("process.env.A; import.meta.url;", None),
-        ("// fetch('a')\nexport {};", None),
-        (
-            "import type { Stats } from 'node:fs'; export type A = Stats;",
-            None,
-        ),
-        ("import fs from 'node:fs'; fs;", builtin("fs")),
-        ("import('os');", builtin("os")),
+        ("import fs from 'node:fs'; fs; fetch;", None),
+        ("process.getBuiltinModule('fs');", None),
         ("import './hop';", Some(Refusal::UnsupportedImport)),
         (
             "const a = './mutated'; import(a);",
             Some(Refusal::ComputedImport),
         ),
-        ("globalThis['fetch']('a');", name("fetch")),
-        ("process.getBuiltinModule('fs');", name("getBuiltinModule")),
-        (
-            "import { getBuiltinModule as load } from 'node:process'; load('fs');",
-            name("getBuiltinModule"),
-        ),
-        (
-            "import { 'loadEnvFile' as load } from 'node:process'; load();",
-            name("loadEnvFile"),
-        ),
-        (
-            "export { getBuiltinModule as load } from 'node:process';",
-            name("getBuiltinModule"),
-        ),
-        ("process[`loadEnvFile`]();", name("loadEnvFile")),
-        ("process.report.getReport();", name("getReport")),
-        (
-            "navigator.hardwareConcurrency;",
-            name("hardwareConcurrency"),
-        ),
-        (
-            "expect(1).toMatchFileSnapshot('a');",
-            name("toMatchFileSnapshot"),
-        ),
-        (
-            "require.resolve('vitest/package.json');",
-            name("require.resolve"),
-        ),
     ] {
-        assert_eq!(refusal(spec), expected, "{spec}");
+        let refusal = Files::new(&[("src/a.spec.ts", spec)]).refusal();
+        assert_eq!(refusal, expected, "{spec}");
     }
 }
 
@@ -188,13 +167,9 @@ fn a_refusal_comes_from_each_module_of_the_closure() {
     let project = Files::new(&[
         ("src/a.spec.ts", "import './first';"),
         ("src/first.ts", "import './second';"),
-        (
-            "src/second.ts",
-            "import fs from 'node:fs'; export const a = fs;",
-        ),
+        ("src/second.ts", "const a = './mutated'; import(a);"),
     ]);
-    let expected = Refusal::BuiltinReachesOutside("fs".into());
-    assert_eq!(project.refusal(), Some(expected));
+    assert_eq!(project.refusal(), Some(Refusal::ComputedImport));
 }
 
 #[test]
@@ -209,43 +184,156 @@ fn a_package_that_is_linked_from_outside_node_modules_has_no_key() {
 }
 
 #[test]
-fn only_a_file_that_imports_a_package_depends_on_all_project_files() {
+fn the_base_key_of_a_fast_file_does_not_depend_on_files_that_are_not_modules() {
     let project = Files::new(&[
         ("node_modules/tool/index.js", "export default 1;"),
         ("src/a.spec.ts", "import a from 'tool'; a;"),
-        ("src/b.spec.ts", "import './mutated';"),
-    ]);
-    let before = project.keys();
-    assert_eq!(project.keys(), before);
-    project.write("data/input.txt", "new");
-    let after = project.keys();
-    let [with_package, alone] = [TestFileId(0), TestFileId(1)];
-    assert!(after[&with_package].is_ok());
-    assert_ne!(after[&with_package], before[&with_package]);
-    assert_eq!(after[&alone], before[&alone]);
-}
-
-#[test]
-fn a_file_that_only_imports_vite_plus_test_stays_in_module_surroundings() {
-    let project = Files::new(&[
-        (
-            "node_modules/vite-plus/package.json",
-            r#"{"name":"vite-plus","exports":{"./test":"./test.js"}}"#,
-        ),
-        (
-            "node_modules/vite-plus/test.js",
-            "export const it = () => {};",
-        ),
-        (
-            "src/a.spec.ts",
-            "import { it } from 'vite-plus/test'; import './mutated'; it;",
-        ),
     ]);
     let before = project.keys();
     assert!(before[&TestFileId(0)].is_ok());
     project.write("data/input.txt", "new");
-    let after = project.keys();
-    assert_eq!(after[&TestFileId(0)], before[&TestFileId(0)]);
+    assert_eq!(project.keys(), before);
+}
+
+#[test]
+fn the_base_key_of_a_stock_file_depends_on_other_files_but_not_on_unrelated_modules() {
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        ("src/other.ts", "export const other = 1 + 1;"),
+        ("vitest.config.ts", "export default {};"),
+    ]);
+    let loads = project.loads(&[], &[(SPEC, &[SPEC, "src/mutated.ts"])]);
+    let key = || {
+        let mut keys = project.keys_for(Some(&loads));
+        keys.remove(&TestFileId(0)).unwrap().unwrap()
+    };
+    let before = key();
+    project.write("src/other.ts", "export const other = 2 + 2;");
+    assert_eq!(key(), before);
+    project.write("vitest.config.ts", "export default { test: {} };");
+    assert_ne!(key(), before);
+}
+
+fn reads(paths: &[&str]) -> ObservedInputs {
+    ObservedInputs {
+        fs_reads: paths.iter().map(|&path| path.into()).collect(),
+        ..ObservedInputs::default()
+    }
+}
+
+#[test]
+fn an_observed_path_changes_the_digest_with_its_kind_content_and_permissions() {
+    let project = Files::new(&[("data/age.txt", "18")]);
+    let path = |name: &str| project.directory.path().join(name);
+    let set_mode = |name: &str, mode| {
+        fs::set_permissions(path(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let link = |target: &str| {
+        let _ = fs::remove_file(path("link"));
+        std::os::unix::fs::symlink(target, path("link")).unwrap();
+    };
+    let observed = reads(&["data", "data/age.txt", "fixtures", "link"]);
+    let digest = || project.observed(&observed).unwrap();
+    let mut seen = vec![digest()];
+    let steps: [(&str, &dyn Fn()); 10] = [
+        ("content", &|| drop(project.write("data/age.txt", "19"))),
+        ("file mode", &|| set_mode("data/age.txt", 0o755)),
+        ("new child", &|| drop(project.write("data/new.txt", ""))),
+        ("directory mode", &|| set_mode("data", 0o700)),
+        ("absent to directory", &|| {
+            fs::create_dir(path("fixtures")).unwrap();
+        }),
+        ("directory to file", &|| {
+            fs::remove_dir(path("fixtures")).unwrap();
+            project.write("fixtures", "");
+        }),
+        ("dangling link", &|| link("target.txt")),
+        ("link with a target", &|| {
+            project.write("target.txt", "1");
+        }),
+        ("content of the target", &|| {
+            project.write("target.txt", "2");
+        }),
+        ("another target with equal content", &|| {
+            project.write("second.txt", "2");
+            link("second.txt");
+        }),
+    ];
+    for (name, step) in steps {
+        assert_eq!(Some(&digest()), seen.last(), "before {name}");
+        step();
+        let after = digest();
+        assert!(!seen.contains(&after), "{name}");
+        seen.push(after);
+    }
+    project.write("not-observed.txt", "");
+    assert_eq!(Some(&digest()), seen.last());
+}
+
+#[test]
+fn an_observed_variable_changes_the_digest_and_another_variable_does_not() {
+    let observed = ObservedInputs {
+        env_keys: BTreeSet::from(["A".into(), "B".into()]),
+        ..ObservedInputs::default()
+    };
+    let digest = |variables: &[(&str, &str)]| {
+        let variables: BTreeMap<_, _> = variables.iter().copied().collect();
+        observed_env_digest(&observed, |name| variables.get(name).map(Into::into))
+    };
+    let first = digest(&[("A", "1")]);
+    assert_eq!(digest(&[("A", "1"), ("C", "3")]), first);
+    for others in [
+        &[("A", "2")][..],
+        &[("B", "1")],
+        &[("A", "1"), ("B", "")],
+        &[],
+    ] {
+        assert_ne!(digest(others), first, "{others:?}");
+    }
+}
+
+#[test]
+fn only_a_list_of_the_environment_depends_on_each_variable() {
+    let observed = |env_all| ObservedInputs {
+        env_all,
+        env_keys: BTreeSet::from(["TSMUTANT_ABSENT".into()]),
+        ..ObservedInputs::default()
+    };
+    let absent = |_: &str| None;
+    let all = environment_digest(std::env::vars_os());
+    assert_eq!(observed_env_digest(&observed(true), absent), all);
+    assert_ne!(observed_env_digest(&observed(false), absent), all);
+}
+
+#[test]
+fn a_native_addon_makes_each_project_file_an_input() {
+    let project = Files::new(&[("data/input.txt", "1")]);
+    let without = ObservedInputs::default();
+    let with = ObservedInputs {
+        loaded_native_addon: true,
+        ..ObservedInputs::default()
+    };
+    let digests = || [&without, &with].map(|observed| project.observed(observed).unwrap());
+    let before = digests();
+    assert_eq!(digests(), before);
+    project.write("data/input.txt", "2");
+    let after = digests();
+    assert_eq!(after[0], before[0]);
+    assert_ne!(after[1], before[1]);
+}
+
+#[test]
+fn an_external_effect_has_no_digest_after_a_merge() {
+    let effect = ObservedInputs {
+        external_effect: Some("fetch".into()),
+        ..ObservedInputs::default()
+    };
+    let mut merged = reads(&["data"]);
+    merged.merge(&effect);
+    merged.merge(&reads(&["other"]));
+    let expected = Refusal::ExternalEffect("fetch".into());
+    assert_eq!(Files::new(&[]).observed(&merged), Err(expected));
+    assert_eq!(merged.fs_reads, reads(&["data", "other"]).fs_reads);
 }
 
 #[test]
@@ -308,14 +396,14 @@ fn the_key_of_a_fast_file_holds_the_modules_of_its_setup_file() {
 }
 
 #[test]
-fn a_fast_file_whose_setup_file_can_read_other_data_has_no_key() {
-    for setup in ["import fs from 'node:fs'; fs;", "import './reads';"] {
+fn a_fast_file_whose_setup_file_has_a_computed_import_has_no_key() {
+    for setup in ["const a = './reads'; import(a);", "import './reads';"] {
         let project = Files::new(&[
             (SPEC, "import './mutated';"),
             (SETUP, setup),
-            ("test/reads.ts", "import 'node:fs';"),
+            ("test/reads.ts", "const a = './below'; import(a);"),
         ]);
-        let expected = Err(Refusal::BuiltinReachesOutside("fs".into()));
+        let expected = Err(Refusal::ComputedImport);
         assert_eq!(project.fast_key_with_setup_file(SETUP), expected, "{setup}");
     }
 }
@@ -343,22 +431,19 @@ fn the_digest_of_a_setup_file_changes_without_the_digest_of_the_project() {
 }
 
 #[test]
-fn a_setup_file_that_can_read_other_data_has_no_key() {
+fn a_setup_file_with_an_import_that_no_static_name_gives_has_no_key() {
     let with_setup = |setup: &str| {
         let project = Files::new(&[
             (SPEC, "import './mutated';"),
             (SETUP, setup),
-            ("test/reads.ts", "import 'node:fs';"),
+            ("test/reads.ts", "const a = './below'; import(a);"),
         ]);
         let loaded = [SPEC, "src/mutated.ts", SETUP, "test/reads.ts"];
         (project.path(SETUP), key_with_setup_file(&project, &loaded))
     };
-    let reads_files = || Refusal::BuiltinReachesOutside("fs".into());
     for (setup, expected) in [
-        ("import fs from 'node:fs'; fs;", reads_files()),
-        ("import './reads';", reads_files()),
+        ("import './reads';", Refusal::ComputedImport),
         ("const a = './reads'; import(a);", Refusal::ComputedImport),
-        ("fetch('a');", Refusal::NameReachesOutside("fetch")),
         ("import './hop';", Refusal::UnsupportedImport),
         ("import './style.css';", Refusal::UnsupportedImport),
         ("export const = ;", Refusal::NotAProjectModule),
@@ -419,7 +504,7 @@ fn only_the_test_files_that_load_a_setup_file_depend_on_it() {
     let project = Files::new(&[
         (SPEC, "import './mutated';"),
         ("src/b.spec.ts", "import './mutated';"),
-        (SETUP, "import 'node:fs';"),
+        (SETUP, "const a = './mutated'; import(a);"),
     ]);
     let loads = project.loads(
         &[SETUP],
@@ -525,24 +610,6 @@ fn an_install_record_above_the_nearest_lockfile_is_in_the_key() {
 }
 
 #[test]
-fn a_package_can_observe_the_target_of_a_symlink_and_the_permissions_of_a_directory() {
-    let project = Files::new(&[
-        ("node_modules/tool/index.js", "export default 1;"),
-        ("src/a.spec.ts", "import a from 'tool'; a;"),
-        ("data/input.txt", ""),
-    ]);
-    let path = |name: &str| project.directory.path().join(name);
-    std::os::unix::fs::symlink("one", path("link")).unwrap();
-    let first = project.keys();
-    fs::remove_file(path("link")).unwrap();
-    std::os::unix::fs::symlink("two", path("link")).unwrap();
-    let second = project.keys();
-    assert_ne!(first, second);
-    fs::set_permissions(path("data"), fs::Permissions::from_mode(0o500)).unwrap();
-    assert_ne!(project.keys(), second);
-}
-
-#[test]
 fn only_a_variable_that_can_make_node_load_an_unknown_file_is_refused() {
     let refused = |name: &str, value: &str| {
         let variables = [(name.into(), value.into())];
@@ -600,7 +667,13 @@ fn an_outcome_that_depends_on_the_machine_load_is_not_kept() {
     let is_kept = |limit| {
         let mut outcomes = RunOutcomes::default();
         let outcome = EvidenceOutcome::OverBudget { limit };
-        outcomes.record(file, mutant, &SelectedTests::Whole, &outcome);
+        outcomes.record(
+            file,
+            mutant,
+            &SelectedTests::Whole,
+            &outcome,
+            Some(&ObservedInputs::default()),
+        );
         outcomes.find(file, mutant, &SelectedTests::Whole) == Some(&outcome)
     };
     assert!(!is_kept(RunLimit::WallClock));

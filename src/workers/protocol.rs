@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,33 @@ impl Reply {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedInputs {
+    #[serde(default)]
+    pub env_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub env_all: bool,
+    #[serde(default)]
+    pub fs_reads: BTreeSet<String>,
+    #[serde(default)]
+    pub loaded_native_addon: bool,
+    #[serde(default)]
+    pub external_effect: Option<String>,
+}
+
+impl ObservedInputs {
+    pub fn merge(&mut self, other: &Self) {
+        self.env_keys.extend(other.env_keys.iter().cloned());
+        self.env_all |= other.env_all;
+        self.fs_reads.extend(other.fs_reads.iter().cloned());
+        self.loaded_native_addon |= other.loaded_native_addon;
+        if self.external_effect.is_none() {
+            self.external_effect.clone_from(&other.external_effect);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisitReply {
@@ -142,6 +169,8 @@ pub struct VisitReply {
     pub load_ms: f64,
     pub wall_ms: f64,
     pub process: ProcessState,
+    #[serde(default)]
+    pub observed: Option<Box<ObservedInputs>>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -181,6 +210,8 @@ pub struct BaselineReply {
     pub load_ms: f64,
     pub wall_ms: f64,
     pub process: ProcessState,
+    #[serde(default)]
+    pub observed: Option<Box<ObservedInputs>>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -300,6 +331,8 @@ pub struct EvidenceReply {
     pub load_ms: f64,
     pub wall_ms: f64,
     pub process: ProcessState,
+    #[serde(default)]
+    pub observed: Option<Box<ObservedInputs>>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -312,6 +345,8 @@ pub struct EvidenceBatchReply {
     pub load_ms: f64,
     pub wall_ms: f64,
     pub process: ProcessState,
+    #[serde(default)]
+    pub observed: Option<Box<ObservedInputs>>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]

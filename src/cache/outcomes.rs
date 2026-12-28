@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use crate::mutants::id::MutantId;
 use crate::schedule::plan::SelectedTests;
 use crate::suite::file::{TestFileId, TestName};
-use crate::workers::protocol::{EvidenceOutcome, RunLimit};
+use crate::workers::protocol::{EvidenceOutcome, ObservedInputs, RunLimit};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileOutcomes {
     pub covering: BTreeMap<MutantId, EvidenceOutcome>,
     pub whole: BTreeMap<MutantId, EvidenceOutcome>,
     pub checks: BTreeMap<Vec<TestName>, EvidenceOutcome>,
+    pub observed: ObservedInputs,
 }
 
 #[derive(Debug, Default)]
@@ -50,11 +51,16 @@ impl RunOutcomes {
         mutant: Option<MutantId>,
         tests: &SelectedTests,
         outcome: &EvidenceOutcome,
+        observed: Option<&ObservedInputs>,
     ) {
+        let Some(observed) = observed else {
+            return;
+        };
         if depends_on_machine_load(outcome) {
             return;
         }
         let outcomes = self.0.entry(file).or_default();
+        outcomes.observed.merge(observed);
         let outcome = outcome.clone();
         match (mutant, tests) {
             (Some(mutant), SelectedTests::Whole) => {
@@ -76,6 +82,7 @@ impl FileOutcomes {
         self.covering.extend(newer.covering.clone());
         self.whole.extend(newer.whole.clone());
         self.checks.extend(newer.checks.clone());
+        self.observed.merge(&newer.observed);
         self
     }
 }

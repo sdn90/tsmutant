@@ -9,7 +9,7 @@ use crate::baseline::measure::measure_baseline;
 use crate::baseline::routes::{StockFiles, StockReason};
 use crate::cache::outcomes::RunOutcomes;
 use crate::cache::refusal::Refusal;
-use crate::cache::session::{KnownResults, ResultCache};
+use crate::cache::session::{KnownResults, ResultCache, SavedResults};
 use crate::modules::build::ProjectBuild;
 use crate::modules::discovery::SourceFiles;
 use crate::modules::instrumented_source::write_instrumented_source;
@@ -267,11 +267,11 @@ impl MeasuredSuite<'_> {
             }
         };
         let [fast, stock] = [self.fast_cache.as_ref(), self.stock_cache.as_ref()];
-        let fast_written = fast.map_or(Ok(()), |cache| cache.save(in_fast, &self.known, new));
-        let stock_written = stock.map_or(Ok(()), |cache| {
-            cache.save(|_| &self.baseline, &self.known, new)
-        });
-        let (refused_files, refusals) = self.refusals();
+        let fast = fast.map(|cache| cache.save(in_fast, &self.known, new));
+        let stock = stock.map(|cache| cache.save(|_| &self.baseline, &self.known, new));
+        let fast = fast.unwrap_or_default();
+        let stock = stock.unwrap_or_default();
+        let (refused_files, refusals) = self.refusals(&fast, &stock);
         let unrepeatable_files = self
             .baseline
             .measured
@@ -287,22 +287,31 @@ impl MeasuredSuite<'_> {
             files: self.files(),
             refusals,
             unrepeatable_files,
-            written: fast_written.and(stock_written),
+            written: fast.written.and(stock.written),
         }
     }
 
-    fn refusals(&self) -> (BTreeSet<TestFileId>, BTreeMap<Refusal, usize>) {
-        let of = |cache: &Option<ResultCache<'_>>| -> Vec<(TestFileId, Refusal)> {
-            let refusals = cache.iter().flat_map(ResultCache::refusals);
+    fn refusals(
+        &self,
+        fast: &SavedResults,
+        stock: &SavedResults,
+    ) -> (BTreeSet<TestFileId>, BTreeMap<Refusal, usize>) {
+        let of = |cache: &Option<ResultCache<'_>>, saved: &SavedResults| -> Vec<_> {
+            let of_key = cache.iter().flat_map(ResultCache::refusals);
+            let of_runs = saved
+                .refusals
+                .iter()
+                .map(|(&file, refusal)| (file, refusal));
+            let refusals = of_key.chain(of_runs);
             refusals
                 .map(|(file, refusal)| (file, refusal.clone()))
                 .collect()
         };
-        let mut in_fast = of(&self.fast_cache);
+        let mut in_fast = of(&self.fast_cache, fast);
         in_fast.retain(|&(file, _)| !self.refused_by_fast.has(file));
         let mut refused_files = BTreeSet::new();
         let mut refusals = BTreeMap::new();
-        for (file, refusal) in in_fast.into_iter().chain(of(&self.stock_cache)) {
+        for (file, refusal) in in_fast.into_iter().chain(of(&self.stock_cache, stock)) {
             refused_files.insert(file);
             *refusals.entry(refusal).or_default() += 1;
         }

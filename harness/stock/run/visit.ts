@@ -5,9 +5,15 @@ import { join } from 'node:path';
 import type { File, Suite, Test } from '@vitest/runner';
 import { afterAll, beforeAll, beforeEach } from 'vitest';
 
+import {
+  addObservedInputs,
+  pauseObservedInputs,
+  takeObservedInputs,
+} from '../../observe/inputs.ts';
 import type {
   EvidenceOutcome,
   MutantId,
+  ObservedInputs,
   TestId,
   VisitTrial,
   VisitTrialOutcome,
@@ -137,7 +143,7 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
     if (!isLoopQuietForFork()) {
       return { outcome: { kind: 'needs-separate-load', reason: 'active-handle' }, steps: 0, wallMs: 0 };
     }
-    const dir = mkdtempSync(join(tmpdir(), 'tsmutant-visit-'));
+    const dir = pauseObservedInputs(() => mkdtempSync(join(tmpdir(), 'tsmutant-visit-')));
     const resultFile = join(dir, 'result.json');
     const started = performance.now();
 
@@ -180,10 +186,13 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
             return { outcome: { kind: 'needs-separate-load', reason: 'crashed' }, steps: 0, wallMs };
           }
           try {
-            const parsed = JSON.parse(readFileSync(resultFile, 'utf8')) as {
+            const text = pauseObservedInputs(() => readFileSync(resultFile, 'utf8'));
+            const parsed = JSON.parse(text) as {
               readonly outcome: EvidenceOutcome;
               readonly steps: number;
+              readonly observed: ObservedInputs;
             };
+            addObservedInputs(parsed.observed);
             return { outcome: parsed.outcome, steps: parsed.steps, wallMs };
           } catch {
             return { outcome: { kind: 'needs-separate-load', reason: 'crashed' }, steps: 0, wallMs };
@@ -210,7 +219,7 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
         addon.killChild(liveChildPid);
       }
       if (pendingChild?.pid === pid) pendingChild = undefined;
-      rmSync(dir, { recursive: true, force: true });
+      pauseObservedInputs(() => rmSync(dir, { recursive: true, force: true }));
     }
   };
 
@@ -224,7 +233,7 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
     tests = identifyTests(file, earlierTests);
     ids = new Map([...tests].map(([id, test]) => [test, id]));
 
-    const addon = loadForkAddon();
+    const addon = pauseObservedInputs(loadForkAddon);
     if (addon === null) {
       for (const trial of plan.trials) {
         replies.push({
@@ -314,14 +323,14 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
       }
       return;
     }
+    const { addon, resultFile } = activeChild;
     const outcome = computeChildOutcome();
+    const observed = takeObservedInputs();
+    const result = JSON.stringify({ outcome, steps: mutantSwitch.steps, observed });
     try {
-      writeFileSync(
-        activeChild.resultFile,
-        JSON.stringify({ outcome, steps: mutantSwitch.steps }),
-      );
+      pauseObservedInputs(() => writeFileSync(resultFile, result));
     } finally {
-      activeChild.addon.exitNow(0);
+      addon.exitNow(0);
     }
   });
 

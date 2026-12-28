@@ -6,6 +6,7 @@ use crate::baseline::run::{CompletedRun, ExclusionReason, KnownFailures};
 use crate::baseline::time_sensitivity::TimeSensitivity;
 use crate::mutants::id::MutantId;
 use crate::suite::file::{TestFileId, TestName};
+use crate::workers::protocol::ObservedInputs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MeasuredFile {
@@ -134,6 +135,7 @@ pub struct Baseline {
     pub measured: BTreeMap<TestFileId, MeasuredFile>,
     pub excluded: BTreeMap<TestFileId, ExclusionReason>,
     pub interrupted: BTreeSet<TestFileId>,
+    pub observed: BTreeMap<TestFileId, ObservedInputs>,
 }
 
 impl Baseline {
@@ -141,6 +143,7 @@ impl Baseline {
         self.measured.extend(other.measured);
         self.excluded.extend(other.excluded);
         self.interrupted.extend(other.interrupted);
+        self.observed.extend(other.observed);
         self
     }
 
@@ -169,6 +172,10 @@ impl Baseline {
                 .extract_if(.., |file, _| is_taken(file))
                 .collect(),
             interrupted: self.interrupted.extract_if(.., is_taken).collect(),
+            observed: self
+                .observed
+                .extract_if(.., |file, _| is_taken(file))
+                .collect(),
         }
     }
 }

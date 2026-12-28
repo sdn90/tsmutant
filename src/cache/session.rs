@@ -1,17 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rayon::prelude::*;
 
 use crate::baseline::file::Baseline;
 use crate::cache::closure_numbers::ClosureNumbers;
-use crate::cache::key::{FileKeys, KeyInputs};
+use crate::cache::key::{FileKeys, KeyInputs, ProjectEntries};
 use crate::cache::outcomes::{FileOutcomes, RunOutcomes};
 use crate::cache::record::{FileRecord, RecordedBaseline};
 use crate::cache::refusal::Refusal;
 use crate::cache::store::RecordStore;
 use crate::modules::build::ProjectBuild;
+use crate::modules::manifest::ModuleId;
 use crate::modules::project::ProjectRoot;
 use crate::suite::file::TestFileId;
 use crate::workers::settings::StockLoads;
@@ -22,7 +24,22 @@ pub struct KnownResults {
     pub outcomes: RunOutcomes,
 }
 
+pub struct SavedResults {
+    pub written: io::Result<()>,
+    pub refusals: BTreeMap<TestFileId, Refusal>,
+}
+
+impl Default for SavedResults {
+    fn default() -> Self {
+        Self {
+            written: Ok(()),
+            refusals: BTreeMap::new(),
+        }
+    }
+}
+
 pub struct ResultCache<'r> {
+    opened: SystemTime,
     build: &'r ProjectBuild,
     store: RecordStore<'r>,
     inputs: KeyInputs<'r>,
@@ -40,6 +57,7 @@ impl<'r> ResultCache<'r> {
         files: BTreeSet<TestFileId>,
         stock: Option<StockLoads>,
     ) -> Self {
+        let opened = SystemTime::now();
         let ranges = build
             .manifest
             .modules
@@ -49,6 +67,7 @@ impl<'r> ResultCache<'r> {
         let inputs = KeyInputs::new(project, settings, build, directory, outputs, files, stock);
         let keys = inputs.read();
         Self {
+            opened,
             build,
             store: RecordStore::new(directory),
             numbers: keys
@@ -64,18 +83,28 @@ impl<'r> ResultCache<'r> {
     }
 
     pub fn load(&self) -> KnownResults {
+        let project_entries = ProjectEntries::new();
         let records: Vec<_> = self
             .keys
             .par_iter()
             .filter_map(|(&file, key)| {
-                let test_file = &self.build.manifest.test_files[file.0 as usize].module;
-                let record = self.store.read(test_file, *key.as_ref().ok()?)?;
+                let base_key = *key.as_ref().ok()?;
+                let record = self.store.find(self.module_of(file), base_key, |record| {
+                    let digest = self
+                        .inputs
+                        .observed_digest(&record.observed, &project_entries);
+                    digest.ok()
+                })?;
                 Some((file, record.into_results(&self.numbers[&file])?))
             })
             .collect();
         let mut known = KnownResults::default();
         for (file, (baseline, outcomes)) in records {
             baseline.add_to(&mut known.baseline, file);
+            known
+                .baseline
+                .observed
+                .insert(file, outcomes.observed.clone());
             known.outcomes.insert_file(file, outcomes);
         }
         known
@@ -86,19 +115,19 @@ impl<'r> ResultCache<'r> {
         baseline_with: impl Fn(TestFileId) -> &'b Baseline + Sync,
         known: &RunOutcomes,
         new: &RunOutcomes,
-    ) -> io::Result<()> {
+    ) -> SavedResults {
         let keys_now = self.inputs.read();
-        self.keys
+        let project_entries = ProjectEntries::new();
+        let saved: Vec<_> = self
+            .keys
             .par_iter()
             .filter(|&(file, key)| keys_now.get(file) == Some(key))
             .filter(|(file, _)| known.of_file(**file).is_none() || new.of_file(**file).is_some())
-            .try_for_each(|(&file, key)| {
-                let (Ok(key), Some(recorded)) =
-                    (key, RecordedBaseline::of(file, baseline_with(file)))
-                else {
-                    return Ok(());
-                };
-                let outcomes = match recorded {
+            .filter_map(|(&file, key)| {
+                let base_key = *key.as_ref().ok()?;
+                let baseline = baseline_with(file);
+                let recorded = RecordedBaseline::of(file, baseline)?;
+                let mut outcomes = match recorded {
                     RecordedBaseline::Unsupported(_) => FileOutcomes::default(),
                     RecordedBaseline::Repeatable(_) => [known, new]
                         .into_iter()
@@ -107,12 +136,36 @@ impl<'r> ResultCache<'r> {
                             joined.joined_with(newer)
                         }),
                 };
-                let test_file = &self.build.manifest.test_files[file.0 as usize].module;
-                match FileRecord::new(recorded, outcomes, &self.numbers[&file]) {
-                    Some(record) => self.store.write(test_file, *key, &record),
-                    None => Ok(()),
+                outcomes.observed.merge(baseline.observed.get(&file)?);
+                let observed = &outcomes.observed;
+                let digest = match self.inputs.observed_digest(observed, &project_entries) {
+                    Ok(digest) => digest,
+                    Err(refusal) => return Some((file, Err(refusal))),
+                };
+                if self.inputs.has_changed_since(self.opened, observed) {
+                    return None;
                 }
+                let record = FileRecord::new(recorded, outcomes, &self.numbers[&file])?;
+                let written = self
+                    .store
+                    .write(self.module_of(file), base_key, digest, &record);
+                Some((file, Ok(written)))
             })
+            .collect();
+        let mut results = SavedResults::default();
+        for (file, result) in saved {
+            match result {
+                Ok(written) => results.written = results.written.and(written),
+                Err(refusal) => {
+                    results.refusals.insert(file, refusal);
+                }
+            }
+        }
+        results
+    }
+
+    fn module_of(&self, file: TestFileId) -> &'r ModuleId {
+        &self.build.manifest.test_files[file.0 as usize].module
     }
 
     pub fn refusals(&self) -> impl Iterator<Item = (TestFileId, &Refusal)> {

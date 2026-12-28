@@ -714,6 +714,7 @@ fn streaming_trace_writes_valid_jsonl_before_drop() {
         load_ms: 3.0,
         wall_ms: 12.0,
         process: ProcessState::Clean,
+        observed: None,
     });
     trace.push(TracedRun::new(run, RunPurpose::Evidence, timing, &single));
 
@@ -738,6 +739,7 @@ fn streaming_trace_writes_valid_jsonl_before_drop() {
         load_ms: 2.0,
         wall_ms: 7.0,
         process: ProcessState::Clean,
+        observed: None,
     });
     let result = match &batch_reply {
         Exchange::Replied(reply) => reply.results.first(),

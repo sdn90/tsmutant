@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::cache::digest::{Digest, FieldHasher};
-use crate::cache::key::{module_digest, packages_of, surroundings};
+use crate::cache::key::{module_digest, packages_of, refuse_unknown_modules};
 use crate::cache::refusal::Refusal;
 use crate::modules::closure::{ImportClosure, closures_in};
 use crate::modules::discovery::SourceFiles;
@@ -56,7 +56,7 @@ fn read_setup_file(
     let closure = closures_in(&graph, &files)
         .remove(&id)
         .ok_or(Refusal::NotAProjectModule)?;
-    surroundings(&closure, &graph)?;
+    refuse_unknown_modules(&closure, &graph)?;
     let mut modules = FieldHasher::default();
     for (id, module) in &graph {
         modules.add_digest(match built_modules.get(id) {

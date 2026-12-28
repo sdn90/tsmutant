@@ -113,6 +113,14 @@ export interface ProcessorUse {
   readonly idleMs: number;
 }
 
+export interface ObservedInputs {
+  readonly envKeys: readonly string[];
+  readonly envAll: boolean;
+  readonly fsReads: readonly string[];
+  readonly loadedNativeAddon: boolean;
+  readonly externalEffect: string | null;
+}
+
 export interface BaselineReply extends ProcessorUse {
   readonly kind: 'baseline';
   readonly request: number;
@@ -120,6 +128,7 @@ export interface BaselineReply extends ProcessorUse {
   readonly loadMs: number;
   readonly wallMs: number;
   readonly process: ProcessState;
+  readonly observed?: ObservedInputs | undefined;
 }
 
 export interface EvidenceReply extends ProcessorUse {
@@ -131,6 +140,7 @@ export interface EvidenceReply extends ProcessorUse {
   readonly loadMs: number;
   readonly wallMs: number;
   readonly process: ProcessState;
+  readonly observed?: ObservedInputs | undefined;
 }
 
 export interface BatchMutantResult {
@@ -146,6 +156,7 @@ export interface EvidenceBatchReply extends ProcessorUse {
   readonly loadMs: number;
   readonly wallMs: number;
   readonly process: ProcessState;
+  readonly observed?: ObservedInputs | undefined;
 }
 
 export type VisitTrialOutcome =
@@ -169,6 +180,7 @@ export interface VisitReply extends ProcessorUse {
   readonly loadMs: number;
   readonly wallMs: number;
   readonly process: ProcessState;
+  readonly observed?: ObservedInputs | undefined;
 }
 
 export type Reply =

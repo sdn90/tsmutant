@@ -1,6 +1,10 @@
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+
+import type { TestProject } from 'vitest/node';
 
 import type { BuildKind } from '../build/manifest.ts';
+import { joinObservedInputs, observeConfigCode, takeObservedInputs } from '../observe/inputs.ts';
+import type { ObserverConfig } from '../observe/inputs.ts';
 import type {
   BaselineCommand,
   BaselineOutcome,
@@ -12,6 +16,7 @@ import type {
   EvidenceCommand,
   EvidenceOutcome,
   EvidenceReply,
+  ObservedInputs,
   ProcessState,
   TestId,
   VisitCommand,
@@ -20,7 +25,7 @@ import type {
 } from '../protocol.ts';
 import { combine, reachNothing } from '../run/baseline.ts';
 import type { BaselineSwitch } from '../run/switch.ts';
-import { StockInstance } from './instance.ts';
+import { loadVitest, StockInstance } from './instance.ts';
 import type { FileRun, RunLimits } from './instance.ts';
 import { stockPathPlugins } from './plugin/plugin.ts';
 import type { RunPlan } from './run/plan.ts';
@@ -93,8 +98,25 @@ const reachesMutantsInGlobalSetup = (): boolean => {
 const messageOf = (error: unknown): string =>
   error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 
+const readsOnlyViteVariables = ({ vite }: TestProject): boolean =>
+  [vite.config.envPrefix ?? 'VITE_'].flat().every((prefix) => prefix.startsWith('VITE_'));
+
+const inputsOfConfig = (root: string, project: TestProject): ObservedInputs => ({
+  ...joinObservedInputs(),
+  envAll: !readsOnlyViteVariables(project),
+  fsReads: [project.vitest.vite, project.vite]
+    .flatMap(({ config }) => config.configFileDependencies)
+    .map((path) => relative(root, path)),
+});
+
+const joinedInputs = (
+  left: ObservedInputs | undefined,
+  right: ObservedInputs | undefined,
+): ObservedInputs | undefined => left && right && joinObservedInputs(left, right);
+
 type Attempt<Outcome> = {
   readonly outcome: Outcome;
+  readonly observed?: ObservedInputs | undefined;
   readonly cost: Cost;
   readonly process: ProcessState;
 };
@@ -102,6 +124,7 @@ type Attempt<Outcome> = {
 export class StockLane {
   readonly #files: LaneFiles;
   #overrun: StepOverrun | undefined;
+  #observation: Promise<void> | undefined;
   #current: { readonly build: BuildKind; readonly instance: StockInstance } | undefined;
 
   constructor(files: LaneFiles) {
@@ -113,6 +136,8 @@ export class StockLane {
     if (this.#current?.build === build) return this.#current.instance;
     await this.close();
     const { root, instrumentedSource, cacheDirectory } = this.#files;
+    this.#observation ??= loadVitest(root).then(() => observeConfigCode(root));
+    await this.#observation;
     const plugins = stockPathPlugins({
       root,
       instrumentedSource,
@@ -125,28 +150,37 @@ export class StockLane {
   }
 
   async baseline({ request, file }: BaselineCommand): Promise<BaselineReply> {
-    const { outcome, cost, process } = await this.#attempt<BaselineOutcome>(() =>
+    const { outcome, observed, cost, process } = await this.#attempt<BaselineOutcome>(() =>
       this.#measure(this.#testFile(file)),
     );
-    return { kind: 'baseline', request, outcome, ...processorUse(cost), process };
+    return { kind: 'baseline', request, outcome, ...processorUse(cost), process, observed };
   }
 
   async evidence(command: EvidenceCommand): Promise<EvidenceReply> {
     let steps = 0;
-    const { outcome, cost, process } = await this.#attempt<EvidenceOutcome>(async () => {
+    const { outcome, observed, cost, process } = await this.#attempt<EvidenceOutcome>(async () => {
       const result = await this.#judge(this.#testFile(command.file), command);
       steps = result.steps;
       return result;
     });
     const { request } = command;
-    return { kind: 'evidence', request, outcome, steps, timers: 0, ...processorUse(cost), process };
+    return {
+      kind: 'evidence',
+      request,
+      outcome,
+      steps,
+      timers: 0,
+      ...processorUse(cost),
+      process,
+      observed,
+    };
   }
 
   async evidenceBatch(command: EvidenceBatchCommand): Promise<EvidenceBatchReply> {
     const unrun = (): readonly BatchMutantResult[] =>
       command.mutants.map(({ mutant }) => ({ mutant, outcome: null, steps: 0 }));
     try {
-      const { results, cost, process } = await this.#judgeBatch(
+      const { results, observed, cost, process } = await this.#judgeBatch(
         this.#testFile(command.file),
         command,
       );
@@ -156,6 +190,7 @@ export class StockLane {
         results,
         ...processorUse(cost),
         process,
+        observed,
       };
     } catch {
       await this.close();
@@ -202,6 +237,7 @@ export class StockLane {
         overrunSignal: overrun.signal,
         earlierTests: [],
         isLastProject: true,
+        observer: this.#observerOf(project!),
       };
       const totalLimitMs = command.trials.reduce(
         (sum, trial) => sum + trial.wallClockLimitMs,
@@ -230,6 +266,7 @@ export class StockLane {
           trials,
           ...processorUse(cost),
           process: clean,
+          observed: this.#inputsOf(project!, run),
         };
       }
       const processState = run.kind === 'stopped' && run.vitest === 'stuck' ? stuck : clean;
@@ -275,16 +312,23 @@ export class StockLane {
     const limits = this.#files.firstBaselineLimits ?? defaultFirstBaselineLimits;
     let cost = noCost;
     let outcome = nothing;
+    let observed: ObservedInputs | undefined = joinObservedInputs();
     const earlierTests: TestId[] = [];
     const projects = instance.projectsOf(testFile);
     for (const [index, project] of projects.entries()) {
       const isLastProject = index === projects.length - 1;
-      const plan: RunPlan = { kind: 'baseline', earlierTests, isLastProject };
+      const plan: RunPlan = {
+        kind: 'baseline',
+        earlierTests,
+        isLastProject,
+        observer: this.#observerOf(project),
+      };
       const laneCpu = process.cpuUsage();
       const first = await instance.run(project, testFile, plan, limits);
       const isBlocked = first.kind === 'stopped' && first.vitest === 'usable';
       const run = isBlocked ? await instance.run(project, testFile, plan, undefined) : first;
       cost = addCost(cost, run, process.cpuUsage(laneCpu));
+      observed = joinedInputs(observed, this.#inputsOf(project, run));
       if (run.kind === 'stopped') {
         const { loadMs, testsMs } = limits;
         const reason = `no end in ${loadMs} ms of load and ${testsMs} ms of tests, and vitest did not stop the run`;
@@ -301,9 +345,9 @@ export class StockLane {
     }
     if (reachesMutantsInGlobalSetup()) {
       const reason = 'a globalSetup file reaches mutants, and it runs one time for all mutants';
-      return { outcome: { kind: 'unsupported', reason }, cost, process: clean };
+      return { outcome: { kind: 'unsupported', reason }, observed, cost, process: clean };
     }
-    return { outcome, cost, process: clean };
+    return { outcome, observed, cost, process: clean };
   }
 
   async #judge(
@@ -315,6 +359,7 @@ export class StockLane {
     this.#overrun = overrun;
     let cost = noCost;
     let steps = 0;
+    let observed: ObservedInputs | undefined = joinObservedInputs();
     const earlierTests: TestId[] = [];
     const projects = instance.projectsOf(testFile);
     for (const [index, project] of projects.entries()) {
@@ -327,6 +372,7 @@ export class StockLane {
         overrunSignal: overrun.signal,
         earlierTests,
         isLastProject: index === projects.length - 1,
+        observer: this.#observerOf(project),
       };
       const attempt = async (): Promise<FileRun> => {
         const laneCpu = process.cpuUsage();
@@ -338,8 +384,10 @@ export class StockLane {
       };
       const first = await attempt();
       const run = first.kind === 'lost' ? await attempt() : first;
+      observed = joinedInputs(observed, this.#inputsOf(project, run));
       const end = (outcome: EvidenceOutcome, state = clean) => ({
         outcome,
+        observed,
         cost,
         steps,
         process: state,
@@ -363,7 +411,7 @@ export class StockLane {
       }
       earlierTests.push(...tests);
     }
-    return { outcome: { kind: 'passed' }, cost, steps, process: clean };
+    return { outcome: { kind: 'passed' }, observed, cost, steps, process: clean };
   }
 
   async #judgeBatch(
@@ -371,6 +419,7 @@ export class StockLane {
     { mutants, wallClockLimitMs }: EvidenceBatchCommand,
   ): Promise<{
     readonly results: readonly BatchMutantResult[];
+    readonly observed?: ObservedInputs | undefined;
     readonly cost: Cost;
     readonly process: ProcessState;
   }> {
@@ -388,6 +437,7 @@ export class StockLane {
       overrunSignal: overrun.signal,
       earlierTests: [],
       isLastProject: true,
+      observer: this.#observerOf(project!),
     };
     const laneCpu = process.cpuUsage();
     const limits = { loadMs: wallClockLimitMs + loadGraceMs, testsMs: wallClockLimitMs };
@@ -402,13 +452,28 @@ export class StockLane {
     if (run.report.kind !== 'evidence-batch') {
       throw new Error('The report is not of a batch evidence run');
     }
-    return { results: run.report.results, cost, process: clean };
+    const { results } = run.report;
+    return { results, observed: this.#inputsOf(project!, run), cost, process: clean };
   }
 
   async close(): Promise<void> {
     const current = this.#current;
     this.#current = undefined;
     await current?.instance.close();
+  }
+
+  #inputsOf(project: TestProject, run: FileRun): ObservedInputs | undefined {
+    if (run.kind !== 'reported') return undefined;
+    const ofConfig = inputsOfConfig(this.#files.root, project);
+    return joinObservedInputs(run.report.observed, takeObservedInputs(), ofConfig);
+  }
+
+  #observerOf(project: TestProject): ObserverConfig {
+    const { root, instrumentedSource, cacheDirectory } = this.#files;
+    return {
+      projectRoot: root,
+      ignoredDirs: [instrumentedSource, cacheDirectory, project.tmpDir],
+    };
   }
 
   #testFile(file: number): string {

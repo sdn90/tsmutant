@@ -305,10 +305,228 @@ fn results_that_can_change_with_no_change_of_the_key_run_again() {
     };
     project.run();
     let (second, work) = project.run();
+    assert_eq!(work.measured_files, 2);
+    assert!(
+        !work.files_with_evidence_runs.contains("src/reads.spec.ts"),
+        "{}",
+        second.output
+    );
+    assert_eq!(project.records().len(), 1);
+    project.0.write("age.txt", "19");
+    let (third, work) = project.run();
     assert_eq!(work.measured_files, 3);
-    let reason = "1 test files are not in the cache: an import of fs can read data outside";
-    assert!(second.output.contains(reason), "{}", second.output);
-    assert_eq!(project.records().len(), 0);
+    project.assert_equals_run_with_no_cache(&third, "a changed file that a test reads");
+}
+
+fn project_without(name: &str) -> Vec<(&'static str, &'static str)> {
+    PROJECT
+        .into_iter()
+        .filter(|(file, _)| *file != name)
+        .collect()
+}
+
+fn age_spec(setup: &str, input: &str) -> String {
+    format!(
+        "import {{ expect, it }} from 'vitest';
+         import {{ isAdult }} from './age';
+         {setup}
+         it('has an answer', async () => {{ expect(isAdult({input})).toBe(true); }});"
+    )
+}
+
+#[test]
+fn a_file_that_imports_node_modules_with_no_use_of_them_is_kept() {
+    let spec = age_spec(
+        "import { readFileSync } from 'node:fs';
+         import { spawn } from 'node:child_process';
+         const reach = () => [readFileSync('a'), spawn('a'), fetch('a')];",
+        "typeof reach === 'function' ? 18 : 0",
+    );
+    let files = [PACKAGE, LOCKFILE, AGE, ("src/age.spec.ts", spec.as_str())];
+    let Some(project) = CachedProject::new(&files) else {
+        return;
+    };
+    project.assert_runs(&["src/age.spec.ts"], "first run");
+    project.assert_runs(&[], "second run");
+}
+
+#[test]
+fn a_file_that_a_test_reads_or_looks_for_is_an_input_of_that_test_only() {
+    let spec = age_spec(
+        "import { existsSync, readFileSync } from 'node:fs';",
+        "existsSync('data/override') ? 40 : Number(readFileSync('data/age.txt', 'utf8'))",
+    );
+    let mut files = project_without("src/age.spec.ts");
+    files.extend([("data/age.txt", "18"), ("src/reads.spec.ts", spec.as_str())]);
+    let Some(project) = CachedProject::new(&files) else {
+        return;
+    };
+    project.run();
+    project.assert_runs(&[], "no change");
+    project.0.write("data/other.txt", "not read");
+    project.assert_runs(&[], "a file that no test reads");
+    project.0.write("data/age.txt", "19");
+    project.assert_runs(&["src/reads.spec.ts"], "a changed file");
+    project.0.write("data/age.txt", "18");
+    project.assert_runs(&[], "the first text again");
+    project.0.write("data/override", "");
+    project.assert_runs(&["src/reads.spec.ts"], "a file that was absent");
+}
+
+#[test]
+fn a_file_that_reaches_outside_the_project_is_not_kept() {
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), "18").unwrap();
+    let reads = age_spec(
+        "import { readFileSync } from 'node:fs';",
+        &format!("Number(readFileSync({:?}, 'utf8'))", outside.path()),
+    );
+    let fetches = age_spec(
+        "const status = () => fetch('http://127.0.0.1:1').then(() => 0, () => 18);",
+        "await status()",
+    );
+    let Some(project) = CachedProject::new(&[
+        PACKAGE,
+        LOCKFILE,
+        AGE,
+        ("src/fetches.spec.ts", &fetches),
+        ("src/plain.spec.ts", &age_spec("", "18")),
+        ("src/reads.spec.ts", &reads),
+    ]) else {
+        return;
+    };
+    for run in ["first", "second"] {
+        let (finished, work) = project.run();
+        assert_eq!(
+            work.measured_files,
+            if run == "first" { 3 } else { 2 },
+            "{run}"
+        );
+        for effect in ["fetch", "fs read outside project"] {
+            let refusal = format!(
+                "1 test files are not in the cache: it performed external I/O during baseline/run: {effect}"
+            );
+            assert!(finished.output.contains(&refusal), "{}", finished.output);
+        }
+    }
+    assert_eq!(project.records().len(), 1);
+    fs::write(outside.path(), "17").unwrap();
+    let (changed, _) = project.run();
+    project.assert_equals_run_with_no_cache(&changed, "a changed file outside the project");
+}
+
+#[test]
+fn a_file_that_imports_a_package_depends_only_on_what_the_package_reads() {
+    let spec = age_spec(
+        "import exists from 'path-exists';",
+        "exists.sync('fixtures') ? 40 : 18",
+    );
+    let files = [PACKAGE, LOCKFILE, AGE, ("src/age.spec.ts", spec.as_str())];
+    let Some(project) = CachedProject::new(&files) else {
+        return;
+    };
+    let measured = |value| {
+        let variables = [("OX_SAMPLE_UNUSED", value)];
+        project.run_with(&[], &variables).1.measured_files
+    };
+    assert_eq!(measured("1"), 1);
+    project.0.write("README.md", "a file that no test reads");
+    assert_eq!(measured("2"), 0);
+    fs::create_dir(project.0.path("fixtures")).unwrap();
+    assert_eq!(measured("2"), 1);
+}
+
+#[test]
+fn a_stock_file_runs_again_only_when_one_of_its_inputs_changes() {
+    let reads = age_spec(
+        "import { readFileSync } from 'node:fs';",
+        "Number(readFileSync('src/limit.ts', 'utf8').length) + Number(process.env.OX_SAMPLE_AGE)",
+    );
+    let config = "import { minutes } from './src/minutes';
+         export default { test: { testTimeout: Number(process.env.OX_SAMPLE_LIMIT) * minutes() } };";
+    let minutes = "import { expect, it } from 'vitest';
+         import { minutes } from './minutes';
+         it('is a time', () => { expect(minutes()).toBeGreaterThan(0); });";
+    let mut files = project_without("src/age.spec.ts");
+    files.extend([
+        ("src/reads.spec.ts", reads.as_str()),
+        ("vitest.config.ts", config),
+        ("src/minutes.ts", "export const minutes = () => 2 - 1;"),
+        ("src/minutes.spec.ts", minutes),
+        ("reports/.keep", ""),
+    ]);
+    let Some(project) = CachedProject::new(&files) else {
+        return;
+    };
+    let run = |age: &str, limit: &str, unused: &str| {
+        let variables = [
+            ("OX_SAMPLE_AGE", age),
+            ("OX_SAMPLE_LIMIT", limit),
+            ("OX_SAMPLE_UNUSED", unused),
+        ];
+        let options = ["--run-loop", "stock"];
+        let (finished, work) = project.run_with(&options, &variables);
+        let (fresh, _) = project.run_with(&[&options[..], &["--no-cache"]].concat(), &variables);
+        assert_eq!(finished.report.files, fresh.report.files);
+        (work.measured_files, work.files_with_evidence_runs)
+    };
+    let of = |files: &[&str]| -> (usize, BTreeSet<String>) {
+        (files.len(), files.iter().map(|&file| file.into()).collect())
+    };
+    let [minutes, price, reads] = [
+        "src/minutes.spec.ts",
+        "src/price.spec.ts",
+        "src/reads.spec.ts",
+    ];
+    let all = [minutes, price, reads];
+    assert_eq!(run("18", "4000", "1"), of(&all));
+    assert_eq!(run("18", "4000", "2"), of(&[]));
+    assert_eq!(run("19", "4000", "2"), of(&[reads]));
+    assert_eq!(run("19", "4500", "2"), of(&all));
+    project
+        .0
+        .write(AGE.0, "export const isAdult = (age: number) => age > 17;");
+    assert_eq!(run("19", "4500", "2"), of(&[reads]));
+    project
+        .0
+        .write(LIMIT.0, "export const limit = () => 2 * 5;");
+    assert_eq!(run("19", "4500", "2"), of(&[price, reads]));
+    project.0.write("vitest.config.ts", &format!("{config}\n"));
+    assert_eq!(run("19", "4500", "2"), of(&all));
+    project
+        .0
+        .write("src/minutes.ts", "export const minutes = () => 3 - 1;");
+    assert_eq!(run("19", "4500", "2"), of(&all));
+}
+
+#[test]
+fn a_module_that_a_vite_plugin_reads_is_an_input_of_each_stock_file() {
+    let spec = age_spec("", "TEXT_LENGTH");
+    let mut files = project_without("src/age.spec.ts");
+    files.extend([
+        ("src/age.spec.ts", spec.as_str()),
+        (
+            "vitest.config.ts",
+            "import { readFileSync } from 'node:fs';
+             const length = () => String(readFileSync('src/limit.ts', 'utf8').length);
+             const transform = (code: string) => code.replace('TEXT_LENGTH', length);
+             export default { plugins: [{ name: 'length', enforce: 'pre', transform }] };",
+        ),
+        ("reports/.keep", ""),
+    ]);
+    let Some(project) = CachedProject::new(&files) else {
+        return;
+    };
+    let measured = || {
+        project
+            .run_with(&["--run-loop", "stock"], &[])
+            .1
+            .measured_files
+    };
+    assert_eq!(measured(), 2);
+    assert_eq!(measured(), 0);
+    project.0.write(LIMIT.0, "export const limit = () => 15;");
+    assert_eq!(measured(), 2);
 }
 
 #[test]
@@ -336,11 +554,7 @@ fn a_failure_that_can_depend_on_processor_time_is_not_kept() {
 
 #[test]
 fn a_project_with_no_lockfile_keeps_no_results() {
-    let without_lockfile: Vec<_> = PROJECT
-        .into_iter()
-        .filter(|file| *file != LOCKFILE)
-        .collect();
-    let Some(project) = CachedProject::new(&without_lockfile) else {
+    let Some(project) = CachedProject::new(&project_without(LOCKFILE.0)) else {
         return;
     };
     project.run();
@@ -360,7 +574,7 @@ fn a_record_that_is_damaged_or_has_another_format_is_ignored() {
         |record| {
             String::from_utf8(record)
                 .unwrap()
-                .replacen("results 1", "results 0", 1)
+                .replacen("results 2", "results 0", 1)
                 .into()
         },
         |record| {

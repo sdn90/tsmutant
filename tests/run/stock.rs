@@ -230,10 +230,13 @@ fn a_result_of_one_run_loop_is_not_a_result_of_the_other() {
 }
 
 #[test]
-fn a_project_with_setup_files_keeps_no_stock_results() {
+fn a_setup_file_that_reads_outside_the_project_keeps_no_stock_results() {
     let mut files = PLAIN[..4].to_vec();
     files.extend([
-        ("src/setup.ts", "import 'node:fs';"),
+        (
+            "src/setup.ts",
+            "import { readdirSync } from 'node:fs'; readdirSync('/');",
+        ),
         (
             "vitest.config.ts",
             "export default { test: { setupFiles: ['./src/setup.ts'] } };",
@@ -245,7 +248,29 @@ fn a_project_with_setup_files_keeps_no_stock_results() {
     project.run(&STOCK);
     let output = project.run(&STOCK).output;
     assert!(output.contains("1 test files measured"), "{output}");
-    assert!(output.contains("the setup file"), "{output}");
+    assert!(output.contains("fs read outside project"), "{output}");
+}
+
+#[test]
+fn a_run_in_a_vm_context_has_verdicts_and_keeps_no_results() {
+    let mut files = PLAIN[..4].to_vec();
+    files.push((
+        "vitest.config.ts",
+        "export default { test: { pool: 'vmThreads' } };",
+    ));
+    let Some(project) = project_of(&files) else {
+        return;
+    };
+    let first = project.run(&STOCK);
+    let second = project.run(&STOCK);
+    assert!(first.output.contains("Killed"), "{}", first.output);
+    assert_eq!(first.report.files, second.report.files);
+    assert!(
+        second.output.contains("1 test files measured"),
+        "{}",
+        second.output
+    );
+    assert!(second.output.contains("a vm context"), "{}", second.output);
 }
 
 #[test]

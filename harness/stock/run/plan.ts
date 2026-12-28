@@ -1,3 +1,4 @@
+import type { ObserverConfig } from '../../observe/inputs.ts';
 import type {
   BatchMutant,
   BatchMutantResult,
@@ -5,6 +6,7 @@ import type {
   CountsByTest,
   EvidenceOutcome,
   MutantId,
+  ObservedInputs,
   TestId,
   TestSelection,
   VisitTrial,
@@ -15,6 +17,7 @@ import type { ProcessorTime } from './host.ts';
 interface PlanInOneProject {
   readonly earlierTests: readonly TestId[];
   readonly isLastProject: boolean;
+  readonly observer: ObserverConfig;
 }
 
 export interface BaselinePlan extends PlanInOneProject {
@@ -54,6 +57,7 @@ export type RunResult =
 export type RunReport = RunResult & {
   readonly tests: readonly TestId[];
   readonly processor: ProcessorTime;
+  readonly observed: ObservedInputs;
 };
 
 declare module 'vitest' {

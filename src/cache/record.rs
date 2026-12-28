@@ -9,7 +9,7 @@ use crate::cache::closure_numbers::ClosureNumbers;
 use crate::cache::outcomes::FileOutcomes;
 use crate::mutants::id::MutantId;
 use crate::suite::file::{TestFileId, TestName};
-use crate::workers::protocol::EvidenceOutcome;
+use crate::workers::protocol::{EvidenceOutcome, ObservedInputs};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -20,6 +20,7 @@ pub enum RecordedBaseline {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRecord {
+    pub observed: ObservedInputs,
     baseline: RecordedBaseline,
     covering: Vec<(NonZeroU32, EvidenceOutcome)>,
     whole: Vec<(NonZeroU32, EvidenceOutcome)>,
@@ -75,6 +76,7 @@ impl FileRecord {
         numbers: &ClosureNumbers,
     ) -> Option<Self> {
         Some(Self {
+            observed: outcomes.observed,
             baseline: baseline.renumbered(|mutant| numbers.in_closure(mutant))?,
             covering: numbered_in_closure(outcomes.covering, numbers)?,
             whole: numbered_in_closure(outcomes.whole, numbers)?,
@@ -90,6 +92,7 @@ impl FileRecord {
             covering: numbered_in_project(self.covering, numbers)?,
             whole: numbered_in_project(self.whole, numbers)?,
             checks: BTreeMap::from_iter(self.checks),
+            observed: self.observed,
         };
         let baseline = self
             .baseline

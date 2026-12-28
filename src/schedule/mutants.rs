@@ -252,10 +252,13 @@ pub fn run_mutants(
                         executed += 1;
                         let end = RunEnd::Outcome(outcome.clone());
                         if !end.is_suspect_failure(&run) {
-                            phase
-                                .log()
-                                .outcomes
-                                .record(run.file, Some(run.mutant), &run.tests, &outcome);
+                            phase.log().outcomes.record(
+                                run.file,
+                                Some(run.mutant),
+                                &run.tests,
+                                &outcome,
+                                reply.observed.as_deref(),
+                            );
                         }
                         match item.after(end) {
                             MutantWork::Closed(closed) => closed_out.push(closed),
@@ -565,7 +568,13 @@ impl MutantPhase<'_> {
                 let end = RunEnd::Outcome(reply.outcome.clone());
                 let is_confirmation = purpose == RunPurpose::Confirmation;
                 if is_first_attempt && !is_confirmation && !end.is_suspect_failure(run) {
-                    outcomes.record(run.file, active, &run.tests, &reply.outcome);
+                    outcomes.record(
+                        run.file,
+                        active,
+                        &run.tests,
+                        &reply.outcome,
+                        reply.observed.as_deref(),
+                    );
                 }
                 end
             }
@@ -640,7 +649,13 @@ impl MutantPhase<'_> {
                 if let Some(outcome) = result.and_then(|item| item.outcome.clone()) {
                     let end = RunEnd::Outcome(outcome.clone());
                     if !end.is_suspect_failure(run) {
-                        outcomes.record(run.file, Some(run.mutant), &run.tests, &outcome);
+                        outcomes.record(
+                            run.file,
+                            Some(run.mutant),
+                            &run.tests,
+                            &outcome,
+                            reply.observed.as_deref(),
+                        );
                     }
                     *slot = Some(end);
                 }

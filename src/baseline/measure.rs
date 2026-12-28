@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use crate::baseline::file::{Baseline, MeasuredFile};
@@ -6,6 +6,7 @@ use crate::baseline::run::{CompletedRun, ExclusionReason};
 use crate::suite::file::TestFileId;
 use crate::workers::error::WorkerError;
 use crate::workers::pool::{Exchange, Progress, WorkItems, Worker, WorkerPool};
+use crate::workers::protocol::ObservedInputs;
 use crate::workers::run_loop::RunLoop;
 
 const RUNS_OF_EACH_FILE: usize = 2;
@@ -21,6 +22,7 @@ struct MeasuredRun {
     file: TestFileId,
     is_after_worker_stop: bool,
     run: Result<CompletedRun, ExclusionReason>,
+    observed: Option<Box<ObservedInputs>>,
 }
 
 pub fn measure_baseline(
@@ -49,30 +51,42 @@ fn run_file(
     limit: Duration,
 ) -> Result<Progress<BaselineWork, MeasuredRun>, WorkerError> {
     let (BaselineWork::First(file) | BaselineWork::AfterWorkerStop(file)) = work;
-    let run = match (worker.baseline(run_loop, file, limit)?, work) {
-        (Exchange::Replied(reply), _) => CompletedRun::from_reply(reply),
-        (Exchange::Silent, _) => Err(ExclusionReason::NoAnswer),
+    let (run, observed) = match (worker.baseline(run_loop, file, limit)?, work) {
+        (Exchange::Replied(mut reply), _) => {
+            let observed = reply.observed.take();
+            (CompletedRun::from_reply(reply), observed)
+        }
+        (Exchange::Silent, _) => (Err(ExclusionReason::NoAnswer), None),
         (Exchange::Stopped(_), BaselineWork::First(_)) => {
             return Ok(Progress::Interrupted(BaselineWork::AfterWorkerStop(file)));
         }
-        (Exchange::Stopped(exit), BaselineWork::AfterWorkerStop(_)) => Err(exit.into()),
+        (Exchange::Stopped(exit), BaselineWork::AfterWorkerStop(_)) => (Err(exit.into()), None),
     };
     Ok(Progress::Finished(MeasuredRun {
         file,
         is_after_worker_stop: matches!(work, BaselineWork::AfterWorkerStop(_)),
         run,
+        observed,
     }))
 }
 
 fn compare_runs(runs: Vec<MeasuredRun>) -> Baseline {
     let mut baseline = Baseline::default();
     let mut first_runs: BTreeMap<TestFileId, CompletedRun> = BTreeMap::new();
+    let mut files_not_observed = BTreeSet::new();
     for MeasuredRun {
         file,
         is_after_worker_stop,
         run,
+        observed,
     } in runs
     {
+        match observed {
+            Some(observed) => baseline.observed.entry(file).or_default().merge(&observed),
+            None => {
+                files_not_observed.insert(file);
+            }
+        }
         if is_after_worker_stop {
             baseline.interrupted.insert(file);
         }
@@ -95,5 +109,8 @@ fn compare_runs(runs: Vec<MeasuredRun>) -> Baseline {
             },
         }
     }
+    baseline
+        .observed
+        .retain(|file, _| !files_not_observed.contains(file));
     baseline
 }

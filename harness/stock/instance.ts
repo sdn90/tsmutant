@@ -37,14 +37,17 @@ function isBenchmarkProject({ config }: TestProject): boolean {
   return Reflect.get(benchmark, 'enabled') === true && 'projectName' in benchmark;
 }
 
+export async function loadVitest(root: string): Promise<VitestNode> {
+  Object.assign(process.env, { TEST: 'true', VITEST: 'true' });
+  process.env['NODE_ENV'] ??= 'test';
+  return import(pathToFileURL(join(vitestDirectory(root), 'dist/node.js')).href);
+}
+
 export async function openVitest(
   root: string,
   plugins: readonly Plugin[],
 ): Promise<OpenedVitest> {
-  Object.assign(process.env, { TEST: 'true', VITEST: 'true' });
-  process.env['NODE_ENV'] ??= 'test';
-  const entry = pathToFileURL(join(vitestDirectory(root), 'dist/node.js')).href;
-  const node = (await import(entry)) as VitestNode;
+  const node = await loadVitest(root);
   const opened = {
     node,
     whenTestFileStarts: (): void => {},

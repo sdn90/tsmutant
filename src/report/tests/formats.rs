@@ -89,6 +89,7 @@ fn results() -> RunResults {
         measured: BTreeMap::new(),
         excluded: BTreeMap::new(),
         interrupted: Default::default(),
+        observed: BTreeMap::new(),
     };
     RunResults {
         scope: MutantScope {

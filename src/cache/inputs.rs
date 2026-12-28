@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, Metadata};
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde_json::Value;
@@ -13,6 +14,7 @@ use crate::cache::digest::{Digest, FieldHasher};
 use crate::cache::refusal::Refusal;
 use crate::modules::discovery::{Entry, entries_below};
 use crate::modules::project::ProjectRoot;
+use crate::workers::protocol::ObservedInputs;
 
 const PACKAGE: &str = "package.json";
 const INSTALLED_VERSIONS: [&str; 10] = [
@@ -28,19 +30,31 @@ const INSTALLED_VERSIONS: [&str; 10] = [
     "node_modules/.modules.yaml",
 ];
 const PREVIOUS_COMMAND_VARIABLE: &str = "_";
-const SHELL_SESSION_VARIABLES: [&str; 11] = [
-    "_",
-    "SHLVL",
-    "PWD",
-    "OLDPWD",
-    "TERM_SESSION_ID",
-    "ITERM_SESSION_ID",
-    "WINDOWID",
-    "TMUX",
-    "TMUX_PANE",
-    "SSH_CLIENT",
-    "SSH_CONNECTION",
+const VARIABLES_OF_THE_RUNTIME: [&str; 21] = [
+    "TZ",
+    "LANG",
+    "LANGUAGE",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_PATH",
+    "NODE_ICU_DATA",
+    "NODE_REDIRECT_WARNINGS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_DISABLE_COLORS",
+    "FORCE_COLOR",
+    "NO_COLOR",
+    "VITEST",
+    "CI",
+    "TEST",
+    "MODE",
+    "BASE_URL",
+    "DEV",
+    "PROD",
+    "SSR",
 ];
+const PREFIXES_OF_THE_RUNTIME: [&str; 7] =
+    ["LC_", "NODE_", "UV_", "V8_", "SSL_", "VITEST_", "VITE_"];
 const SETTINGS_OF_EACH_TEST_FILE: [&str; 3] = ["testFiles", "fileRefusals", "imports"];
 
 pub fn program() -> Result<Digest, Refusal> {
@@ -98,16 +112,119 @@ pub fn environment_digest(vars: impl IntoIterator<Item = (OsString, OsString)>) 
     )
 }
 
-pub fn environment_without_shell_session() -> Digest {
+pub fn runtime_environment() -> Digest {
     let mut sorted: Vec<_> = env::vars_os()
-        .filter(|(name, _)| {
-            !SHELL_SESSION_VARIABLES
-                .iter()
-                .any(|session| name == session)
-        })
+        .filter(|(name, _)| name.to_str().is_some_and(is_of_the_runtime))
         .collect();
     sorted.sort();
     variables(sorted)
+}
+
+fn is_of_the_runtime(name: &str) -> bool {
+    VARIABLES_OF_THE_RUNTIME.contains(&name)
+        || PREFIXES_OF_THE_RUNTIME
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+pub fn observed_env_digest(
+    observed: &ObservedInputs,
+    value_of: impl Fn(&str) -> Option<OsString>,
+) -> Digest {
+    if observed.env_all {
+        return environment_in_order();
+    }
+    let mut hasher = FieldHasher::default();
+    for key in &observed.env_keys {
+        hasher.add(key);
+        match value_of(key) {
+            Some(value) => hasher.add("present").add(value.as_encoded_bytes()),
+            None => hasher.add("absent"),
+        };
+    }
+    hasher.finish()
+}
+
+pub fn variable(name: &str) -> Option<OsString> {
+    let can_be_a_name = !name.is_empty() && !name.contains(['=', '\0']);
+    can_be_a_name.then(|| env::var_os(name)).flatten()
+}
+
+pub fn observed_path_digest(project: &ProjectRoot, relative: &str) -> Result<Digest, Refusal> {
+    let path = project.path().join(relative);
+    let mut hasher = FieldHasher::default();
+    let Some(metadata) = present(fs::symlink_metadata(&path), &path)? else {
+        return Ok(hasher.add("absent").finish());
+    };
+    if !metadata.is_symlink() {
+        add_content(&mut hasher, &path, &metadata)?;
+        return Ok(hasher.finish());
+    }
+    let target = fs::read_link(&path).map_err(|_| Refusal::unreadable(&path))?;
+    hasher
+        .add("symlink")
+        .add(target.as_os_str().as_encoded_bytes());
+    match present(fs::metadata(&path), &path)? {
+        Some(metadata) => add_content(&mut hasher, &path, &metadata)?,
+        None => {
+            hasher.add("dangling");
+        }
+    }
+    Ok(hasher.finish())
+}
+
+fn add_content(hasher: &mut FieldHasher, path: &Path, metadata: &Metadata) -> Result<(), Refusal> {
+    let unreadable = |_| Refusal::unreadable(path);
+    let mode = metadata.mode().to_le_bytes();
+    if metadata.is_dir() {
+        let mut children = fs::read_dir(path)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| {
+                        entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?)))
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+            })
+            .map_err(unreadable)?;
+        children.sort_by(|(left, _), (right, _)| left.cmp(right));
+        hasher.add("dir").add(mode);
+        for (name, kind) in children {
+            hasher
+                .add(name.as_encoded_bytes())
+                .add([u8::from(kind.is_dir()), u8::from(kind.is_symlink())]);
+        }
+    } else if metadata.is_file() {
+        hasher
+            .add("file")
+            .add(mode)
+            .add(fs::read(path).map_err(unreadable)?);
+    } else {
+        return Err(Refusal::unreadable(path));
+    }
+    Ok(())
+}
+
+fn present<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>, Refusal> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(_) => Err(Refusal::unreadable(path)),
+    }
+}
+
+pub fn has_changed_since(path: &Path, time: SystemTime) -> bool {
+    let is_newer = |metadata: Metadata| {
+        let seconds = u64::try_from(metadata.ctime()).unwrap_or_default();
+        let nanoseconds = u32::try_from(metadata.ctime_nsec()).unwrap_or_default();
+        UNIX_EPOCH + Duration::new(seconds, nanoseconds) > time
+    };
+    let existing = path.ancestors().find_map(|place| {
+        let itself = fs::symlink_metadata(place).ok()?;
+        Some((itself, fs::metadata(place).ok()))
+    });
+    existing.is_some_and(|(itself, target)| is_newer(itself) || target.is_some_and(is_newer))
 }
 
 fn variables(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Digest {
@@ -123,11 +240,11 @@ fn variables(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Diges
 pub fn project_entries(
     project: &ProjectRoot,
     store: &Path,
-    outputs: &[PathBuf],
+    is_left_out: impl Fn(&Path) -> bool,
 ) -> Result<Digest, Refusal> {
     let mut entries = entries_below(project.path(), Some(store))
         .map_err(|_| Refusal::unreadable(project.path()))?;
-    entries.retain(|entry| !outputs.contains(&entry.path));
+    entries.retain(|entry| !is_left_out(&entry.path));
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     let digests: Vec<_> = entries
         .par_iter()
@@ -163,11 +280,5 @@ pub fn file(path: &Path) -> Result<Digest, Refusal> {
 }
 
 pub fn optional_file(path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Ok(None)
-        }
-        Err(_) => Err(Refusal::unreadable(path)),
-    }
+    present(fs::read(path), path)
 }

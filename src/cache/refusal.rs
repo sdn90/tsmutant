@@ -8,10 +8,6 @@ pub enum Refusal {
     UnsupportedImport,
     #[error("an import has a computed specifier")]
     ComputedImport,
-    #[error("an import of {0} can read data outside the project modules")]
-    BuiltinReachesOutside(String),
-    #[error("the name {0} can read data outside the project modules")]
-    NameReachesOutside(&'static str),
     #[error("{} is a package outside node_modules", .0.display())]
     LinkedPackage(PathBuf),
     #[error(
@@ -28,6 +24,8 @@ pub enum Refusal {
     GlobalSetup,
     #[error("vitest loads a module that the static imports do not name")]
     ImportOutsideGraph,
+    #[error("it performed external I/O during baseline/run: {0}")]
+    ExternalEffect(String),
     #[error("cannot read {}", .0.display())]
     Unreadable(PathBuf),
 }
