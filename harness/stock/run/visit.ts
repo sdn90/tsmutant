@@ -39,6 +39,62 @@ interface ActiveChild {
   readonly trial: VisitTrial;
 }
 
+const silencedRpcMethods = new Set<PropertyKey>([
+  'onTaskUpdate',
+  'onTaskArtifactRecord',
+  'onUserConsoleLog',
+  'onQueued',
+  'onCollected',
+  'onFinished',
+  'onAfterSuiteRun',
+  'onUnhandledError',
+  'onAsyncLeaks',
+  'onTestModuleDependencies',
+  'onTestBenchmark',
+  'ensureModuleGraphEntry',
+  'snapshotSaved',
+  'writeBenchmarkResult',
+  'onCancel',
+]);
+
+const silencedRpcCall = Object.assign(() => Promise.resolve(undefined), {
+  asEvent: () => undefined,
+});
+
+const silencedCountCall = Object.assign(() => Promise.resolve(0), {
+  asEvent: () => 0,
+});
+
+function silenceChildIpc(): void {
+  const workerState: unknown = Reflect.get(globalThis, '__vitest_worker__');
+  if (typeof workerState === 'object' && workerState !== null) {
+    const rpc: unknown = Reflect.get(workerState, 'rpc');
+    if (typeof rpc === 'object' && rpc !== null) {
+      const proxy = new Proxy(rpc, {
+        get(target, prop, receiver) {
+          if (prop === 'getCountOfFailedTests') return silencedCountCall;
+          if (silencedRpcMethods.has(prop)) return silencedRpcCall;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const descriptor = Object.getOwnPropertyDescriptor(workerState, 'rpc');
+      if (descriptor === undefined || descriptor.writable) {
+        Reflect.set(workerState, 'rpc', proxy);
+      } else if (descriptor.configurable) {
+        Object.defineProperty(workerState, 'rpc', {
+          value: proxy,
+          writable: true,
+          configurable: true,
+          enumerable: descriptor.enumerable ?? true,
+        });
+      }
+    }
+  }
+  if (typeof process.send === 'function') {
+    process.send = () => false;
+  }
+}
+
 export function recordVisit(file: File, plan: VisitPlan): RunRecord {
   const { earlierTests, isLastProject } = plan;
   const knownFailing = new Set(plan.knownFailing);
@@ -50,6 +106,8 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
   let isOverSteps = false;
   let hasFailure = false;
   let activeChild: ActiveChild | undefined;
+  let pendingChild: { readonly addon: ForkAddon; readonly pid: number } | undefined;
+  let visitAborted = false;
   const replies: VisitTrialReply[] = [];
 
   const mutantSwitch = evidenceSwitch(0, Number.POSITIVE_INFINITY, () => {
@@ -85,6 +143,7 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
 
     const pid = addon.forkProcess();
     if (pid === 0) {
+      silenceChildIpc();
       activeChild = { addon, resultFile, trial };
       mutantSwitch.active = activeMutant;
       mutantSwitch.steps = 0;
@@ -108,11 +167,14 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
       return 'child';
     }
 
+    let liveChildPid: number | undefined = pid;
+    pendingChild = { addon, pid };
     try {
       const deadline = started + trial.wallClockLimitMs;
-      while (true) {
+      while (!visitAborted) {
         const status = addon.waitChild(pid);
         if (status.exited) {
+          liveChildPid = undefined;
           const wallMs = performance.now() - started;
           if (status.signal !== 0 || status.code !== 0) {
             return { outcome: { kind: 'needs-separate-load', reason: 'crashed' }, steps: 0, wallMs };
@@ -129,6 +191,7 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
         }
         if (performance.now() >= deadline) {
           addon.killChild(pid);
+          liveChildPid = undefined;
           return {
             outcome: { kind: 'over-budget', limit: 'wall-clock' },
             steps: 0,
@@ -137,10 +200,24 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
         }
         await sleepMs(1);
       }
+      return {
+        outcome: { kind: 'needs-separate-load', reason: 'crashed' },
+        steps: 0,
+        wallMs: performance.now() - started,
+      };
     } finally {
+      if (liveChildPid !== undefined) {
+        addon.killChild(liveChildPid);
+      }
+      if (pendingChild?.pid === pid) pendingChild = undefined;
       rmSync(dir, { recursive: true, force: true });
     }
   };
+
+  const totalHookTimeoutMs = Math.max(
+    30_000,
+    plan.trials.reduce((sum, trial) => sum + trial.wallClockLimitMs, 0) + 10_000,
+  );
 
   beforeAll(async () => {
     isCollected = true;
@@ -162,13 +239,13 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
     }
 
     let nullChecked = false;
-    let boundaryUsable = true;
+    let unusableReason: 'active-handle' | 'crashed' | 'null-branch-failed' | undefined;
 
     for (const trial of plan.trials) {
-      if (!boundaryUsable) {
+      if (unusableReason !== undefined) {
         replies.push({
           mutant: trial.mutant,
-          outcome: { kind: 'needs-separate-load', reason: 'null-branch-failed' },
+          outcome: { kind: 'needs-separate-load', reason: unusableReason },
           steps: 0,
           wallMs: 0,
         });
@@ -177,12 +254,23 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
       const res = await forkTrial(addon, trial, trial.mutant);
       if (res === 'child') return;
 
-      if (res.outcome.kind !== 'passed' && res.outcome.kind !== 'needs-separate-load' && !nullChecked) {
+      if (res.outcome.kind === 'needs-separate-load') {
+        if (replies.length === 0) {
+          unusableReason =
+            res.outcome.reason === 'active-handle' || res.outcome.reason === 'crashed'
+              ? res.outcome.reason
+              : 'null-branch-failed';
+        }
+        replies.push({ mutant: trial.mutant, ...res });
+        continue;
+      }
+
+      if (res.outcome.kind !== 'passed' && !nullChecked) {
         nullChecked = true;
         const control = await forkTrial(addon, trial, 0);
         if (control === 'child') return;
         if (control.outcome.kind !== 'passed') {
-          boundaryUsable = false;
+          unusableReason = 'null-branch-failed';
           replies.push({
             mutant: trial.mutant,
             outcome: { kind: 'needs-separate-load', reason: 'null-branch-failed' },
@@ -196,7 +284,7 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
     }
 
     skipTestsNotStarted(file);
-  });
+  }, totalHookTimeoutMs);
 
   beforeEach(({ task, skip }) => {
     if (activeChild === undefined) {
@@ -218,7 +306,14 @@ export function recordVisit(file: File, plan: VisitPlan): RunRecord {
   });
 
   afterAll(() => {
-    if (activeChild === undefined) return;
+    if (activeChild === undefined) {
+      visitAborted = true;
+      if (pendingChild !== undefined) {
+        pendingChild.addon.killChild(pendingChild.pid);
+        pendingChild = undefined;
+      }
+      return;
+    }
     const outcome = computeChildOutcome();
     try {
       writeFileSync(

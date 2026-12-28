@@ -177,6 +177,8 @@ export class StockLane {
         steps: 0,
         wallMs: 0,
       }));
+    const started = performance.now();
+    const attemptCpu = process.cpuUsage();
     try {
       const testFile = this.#testFile(command.file);
       const instance = await this.open('mutant');
@@ -212,10 +214,20 @@ export class StockLane {
       });
       const cost = addCost(noCost, run, process.cpuUsage(laneCpu));
       if (run.kind === 'reported' && run.report.kind === 'visit') {
+        const reported = new Map(run.report.trials.map((trial) => [trial.mutant, trial]));
+        const trials = command.trials.map(
+          ({ mutant }): VisitTrialReply =>
+            reported.get(mutant) ?? {
+              mutant,
+              outcome: { kind: 'needs-separate-load', reason: 'crashed' },
+              steps: 0,
+              wallMs: 0,
+            },
+        );
         return {
           kind: 'visit',
           request: command.request,
-          trials: run.report.trials,
+          trials,
           ...processorUse(cost),
           process: clean,
         };
@@ -230,11 +242,17 @@ export class StockLane {
       };
     } catch {
       await this.close();
+      const usage = process.cpuUsage(attemptCpu);
+      const cost: Cost = {
+        cpuMs: (usage.user + usage.system) / 1000,
+        loadMs: 0,
+        wallMs: performance.now() - started,
+      };
       return {
         kind: 'visit',
         request: command.request,
         trials: fallbackTrials('crashed'),
-        ...processorUse(noCost),
+        ...processorUse(cost),
         process: clean,
       };
     }

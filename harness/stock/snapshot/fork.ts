@@ -22,6 +22,7 @@ export const forkWorkerExecArgv: readonly string[] = [
   '--single-threaded-gc',
   '--no-concurrent-recompilation',
   '--no-concurrent-sparkplug',
+  '--no-wasm-async-compilation',
 ];
 
 const forkAddonSource = `#include <node_api.h>
