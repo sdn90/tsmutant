@@ -49,7 +49,7 @@ async function observePair(observeMutated, observeSwitched) {
   return [await observeMutated(LONG_LIMIT_MS), switched];
 }
 
-async function compare({ name, mode, inputs, original, mutant, baseline, references }) {
+async function compare({ name, mode, inputs, original, mutant, baseline, unified, references }) {
   const violations = [];
   const noticed = new Set();
   const statistics = { reached: 0, equalValue: 0 };
@@ -57,6 +57,7 @@ async function compare({ name, mode, inputs, original, mutant, baseline, referen
     if (actual !== expected) violations.push(`${name} ${text} ${rule}\n--- actual\n${actual}\n--- expected\n${expected}`);
   };
   const [runOriginal, runMutant, runBaseline] = [original, mutant, baseline].map((code) => compileOrReport(mode, code));
+  const runUnified = unified === undefined ? undefined : compileOrReport(mode, unified);
   const runReferences = references.map(([id, code]) => [id, compileOrReport(mode, code)]);
   for (const text of inputs) {
     const newInput = vm.runInThisContext(`(log) => (${text})`);
@@ -67,12 +68,30 @@ async function compare({ name, mode, inputs, original, mutant, baseline, referen
     expectEqual('mutant build with no mutant', text, await observe(runMutant, inactive, newInput), plain);
     expectEqual('baseline build', text, await observe(runBaseline, recorder, newInput), plain);
     expectEqual('steps of the mutant build against the baseline build', text, inactive.steps, recorder.steps);
+    const unifiedRecorder = runUnified === undefined ? undefined : { ...baselineRecorder(), active: 0 };
+    const unifiedInactive = runUnified === undefined ? undefined : mutantSwitch();
+    if (runUnified !== undefined) {
+      expectEqual('unified build with no mutant', text, await observe(runUnified, unifiedInactive, newInput), plain);
+      expectEqual('unified build recording', text, await observe(runUnified, unifiedRecorder, newInput), plain);
+      expectEqual('steps of the unified build against the baseline build', text, unifiedInactive.steps, recorder.steps);
+      expectEqual('steps of the unified recording against the baseline build', text, unifiedRecorder.steps, recorder.steps);
+    }
     for (const [id, runReference] of runReferences) {
       const [mutated, switched] = await observePair(
         (limit) => observe(runReference, undefined, newInput, limit),
         () => observe(runMutant, mutantSwitch(id), newInput),
       );
       expectEqual(`mutant ${id} against its reference`, text, switched, mutated);
+      if (runUnified !== undefined) {
+        const [, unifiedSwitched] = await observePair(
+          (limit) => observe(runReference, undefined, newInput, limit),
+          () => observe(runUnified, mutantSwitch(id), newInput),
+        );
+        expectEqual(`unified mutant ${id} against its reference`, text, unifiedSwitched, mutated);
+        if (!unifiedRecorder.differs(id)) {
+          expectEqual(`unified mutant ${id} has no recorded difference`, text, unifiedSwitched, plain);
+        }
+      }
       if (mutated !== plain) noticed.add(id);
       if (recorder.reached(id)) statistics.reached++;
       if (!recorder.differs(id)) {

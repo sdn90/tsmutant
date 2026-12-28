@@ -12,9 +12,12 @@ use crate::mutants::site::Shadow;
 
 pub const SWITCH: &str = "__tsmutant";
 pub const ACTIVE: &str = "active";
+pub const RECORD: &str = "record";
 pub const REACH: &str = "reach";
 pub const BINARY: &str = "binary";
 pub const TRUTH: &str = "truth";
+pub const EVAL_BINARY: &str = "evalBinary";
+pub const EVAL_TRUTH: &str = "evalTruth";
 pub const STEPS: &str = "steps";
 pub const BUDGET: &str = "budget";
 pub const OVER_BUDGET: &str = "overBudget";
@@ -95,6 +98,10 @@ pub fn is_active<'a>(id: MutantId, builder: &AstBuilder<'a>) -> Expression<'a> {
     Expression::new_binary_expression(SPAN, active, BinaryOperator::StrictEquality, id, builder)
 }
 
+pub fn is_record<'a>(builder: &AstBuilder<'a>) -> Expression<'a> {
+    field(RECORD, builder)
+}
+
 pub fn is_inactive<'a>(id: MutantId, builder: &AstBuilder<'a>) -> Expression<'a> {
     let (active, id) = (field(ACTIVE, builder), number(id, builder));
     Expression::new_binary_expression(SPAN, active, BinaryOperator::StrictInequality, id, builder)
@@ -111,11 +118,35 @@ pub fn reach<'a>(
     )
 }
 
+pub fn record_reach<'a>(
+    ids: impl IntoIterator<Item = MutantId>,
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    Expression::new_logical_expression(
+        SPAN,
+        is_record(builder),
+        LogicalOperator::And,
+        reach(ids, builder),
+        builder,
+    )
+}
+
 pub fn reach_statement<'a>(id: MutantId, builder: &AstBuilder<'a>) -> Statement<'a> {
     Statement::new_expression_statement(SPAN, reach([id], builder), builder)
 }
 
-pub fn binary<'a>(
+pub fn record_reach_statement<'a>(id: MutantId, builder: &AstBuilder<'a>) -> Statement<'a> {
+    Statement::new_if_statement(
+        SPAN,
+        is_record(builder),
+        reach_statement(id, builder),
+        None,
+        builder,
+    )
+}
+
+fn binary_with<'a>(
+    helper: &'static str,
     operator: BinaryOperator,
     left: Expression<'a>,
     right: Expression<'a>,
@@ -133,13 +164,34 @@ pub fn binary<'a>(
         [number(id, builder), shadow]
     });
     helper_call(
-        BINARY,
+        helper,
         [name(operator), left, right].into_iter().chain(shadows),
         builder,
     )
 }
 
-pub fn truth<'a>(
+pub fn binary<'a>(
+    operator: BinaryOperator,
+    left: Expression<'a>,
+    right: Expression<'a>,
+    shadows: &[(MutantId, Shadow)],
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    binary_with(BINARY, operator, left, right, shadows, builder)
+}
+
+pub fn eval_binary<'a>(
+    operator: BinaryOperator,
+    left: Expression<'a>,
+    right: Expression<'a>,
+    shadows: &[(MutantId, Shadow)],
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    binary_with(EVAL_BINARY, operator, left, right, shadows, builder)
+}
+
+fn truth_with<'a>(
+    helper: &'static str,
     value: Expression<'a>,
     constants: &[(MutantId, bool)],
     builder: &AstBuilder<'a>,
@@ -150,7 +202,23 @@ pub fn truth<'a>(
             Expression::new_boolean_literal(SPAN, constant, builder),
         ]
     });
-    helper_call(TRUTH, std::iter::once(value).chain(constants), builder)
+    helper_call(helper, std::iter::once(value).chain(constants), builder)
+}
+
+pub fn truth<'a>(
+    value: Expression<'a>,
+    constants: &[(MutantId, bool)],
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    truth_with(TRUTH, value, constants, builder)
+}
+
+pub fn eval_truth<'a>(
+    value: Expression<'a>,
+    constants: &[(MutantId, bool)],
+    builder: &AstBuilder<'a>,
+) -> Expression<'a> {
+    truth_with(EVAL_TRUTH, value, constants, builder)
 }
 
 fn next_step<'a>(builder: &AstBuilder<'a>) -> Expression<'a> {

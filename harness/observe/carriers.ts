@@ -96,8 +96,15 @@ export function observeLiteral<T extends Record<PropertyKey, unknown>>(
     return { found: false };
   };
 
+  const isWholeMutated = (): boolean =>
+    !host.record && host.active !== 0 && wholeIds.includes(host.active);
+
   const materializeActive = (): void => {
     if (host.record || host.active === 0) return;
+    if (isWholeMutated()) {
+      for (const key of Reflect.ownKeys(target)) Reflect.deleteProperty(target, key);
+      return;
+    }
     const record: Record<PropertyKey, unknown> = target;
     for (const key of fields.keys()) {
       const replacement = activeValueFor(key);
@@ -110,6 +117,7 @@ export function observeLiteral<T extends Record<PropertyKey, unknown>>(
   return new Proxy(target, {
     get(obj, prop, receiver) {
       if (prop === OBSERVED) return meta;
+      if (isWholeMutated()) return Reflect.get(Object.prototype, prop, receiver);
       if (typeof prop === 'string') {
         if (pausedDepth === 0 && host.record) {
           if (wholeIds.length > 0) host.observe(...wholeIds);
@@ -128,21 +136,25 @@ export function observeLiteral<T extends Record<PropertyKey, unknown>>(
     },
     has(obj, prop) {
       observeAll(meta);
+      if (isWholeMutated()) return prop in Object.prototype;
       materializeActive();
       return Reflect.has(obj, prop);
     },
     ownKeys(obj) {
       observeAll(meta);
+      if (isWholeMutated()) return [];
       materializeActive();
       return Reflect.ownKeys(obj);
     },
     getOwnPropertyDescriptor(obj, prop) {
       observeAll(meta);
+      if (isWholeMutated()) return undefined;
       materializeActive();
       return Reflect.getOwnPropertyDescriptor(obj, prop);
     },
     set(obj, prop, value, receiver) {
       observeAll(meta);
+      if (isWholeMutated()) materializeActive();
       if (typeof prop === 'string') {
         fields.delete(prop);
         cachedReplacements.delete(prop);

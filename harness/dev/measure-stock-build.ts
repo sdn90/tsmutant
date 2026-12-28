@@ -9,7 +9,7 @@ import { json, list, object, text } from '../parse.ts';
 import { stockPathPlugins } from '../stock/plugin/plugin.ts';
 import { vitestDirectory } from '../vitest/location.ts';
 
-const sides = ['stock', 'baseline', 'mutant'] as const;
+const sides = ['stock', 'unified'] as const;
 type Side = (typeof sides)[number];
 
 interface Measurement {
@@ -36,7 +36,7 @@ async function transformEachModule(
   const entry = pathToFileURL(join(vitestDirectory(root), 'dist/node.js')).href;
   const { createVitest } = (await import(entry)) as typeof import('vitest/node');
   const plugins =
-    side === 'stock' ? [] : stockPathPlugins({ instrumentedSource, build: side, cacheDirectory });
+    side === 'stock' ? [] : stockPathPlugins({ instrumentedSource, cacheDirectory });
   const vitest = await createVitest(
     'test',
     { root, watch: false },

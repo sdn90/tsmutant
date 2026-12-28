@@ -77,8 +77,7 @@ export const instrumentation = (source: InstrumentedSource): Plugin => ({
   resolveId: (id) => (id === buildModule ? resolvedBuildModule : undefined),
   load: (id) =>
     id === resolvedBuildModule
-      ? `export const build = ${JSON.stringify(source.build)};\n` +
-        `export const highestMutant = ${source.highestMutant};\n`
+      ? `export const highestMutant = ${source.highestMutant};\n`
       : undefined,
   transform: {
     order: 'pre',
@@ -88,7 +87,6 @@ export const instrumentation = (source: InstrumentedSource): Plugin => ({
       const { code, map, original } = source.read(module);
       if (!isSameSource(textInVite, original)) throw new SourceTextDiffers(module.id);
       const importOfSwitch = `import ${JSON.stringify(switchModule)};`;
-      if (source.build === 'mutant') return { code: `${code}\n${importOfSwitch}\n`, map };
       const started = withModuleStart({ code, map });
       return { ...started, code: `${started.code}\n${importOfSwitch}${moduleEnd}\n` };
     },

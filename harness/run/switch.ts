@@ -6,7 +6,7 @@ import {
   type ObservationHost,
 } from '../observe/carriers.ts';
 import type { MutantId } from '../protocol.ts';
-import type { ReachRecorder } from './reach.ts';
+import { applyBinary, type ReachRecorder, type Shadow } from './reach.ts';
 
 export class StepBudgetExceeded extends Error {
   override name = 'StepBudgetExceeded';
@@ -20,6 +20,13 @@ export interface MutantSwitch extends Partial<RecordHelpers> {
   steps: number;
   budget: number;
   readonly overBudget: () => never;
+  readonly evalBinary: (
+    operator: string,
+    left: unknown,
+    right: unknown,
+    ...shadows: Shadow[]
+  ) => unknown;
+  readonly evalTruth: (value: unknown, ...constants: Shadow[]) => unknown;
   readonly literal: <T extends Record<PropertyKey, unknown>>(
     target: T,
     fields: readonly FieldMutant[],
@@ -82,6 +89,21 @@ class BaselineSwitchState implements BaselineSwitch {
     this.#reach(...ids);
   }
 
+  evalBinary(
+    operator: string,
+    left: unknown,
+    right: unknown,
+    ...shadows: Shadow[]
+  ): unknown {
+    return this.record
+      ? this.binary(operator, left, right, ...shadows)
+      : applyBinary(operator, left, right);
+  }
+
+  evalTruth(value: unknown, ...constants: Shadow[]): unknown {
+    return this.record ? this.truth(value, ...constants) : value;
+  }
+
   literal<T extends Record<PropertyKey, unknown>>(
     target: T,
     fields: readonly FieldMutant[],
@@ -124,6 +146,14 @@ class EvidenceSwitch implements MutantSwitch {
   overBudget(): never {
     this.#onOverBudget();
     throw new StepBudgetExceeded(`The run used more than ${this.budget} steps`);
+  }
+
+  evalBinary(operator: string, left: unknown, right: unknown): unknown {
+    return applyBinary(operator, left, right);
+  }
+
+  evalTruth(value: unknown): unknown {
+    return value;
   }
 
   literal<T extends Record<PropertyKey, unknown>>(

@@ -132,30 +132,30 @@ test(
     const instrumentedSource = join(directory, 'instrumented');
     execFileSync(binary!, ['instrument', root, `--out=${instrumentedSource}`]);
     const before = directoryState(root);
-    const run = (build: 'none' | 'baseline' | 'mutant'): ReturnType<typeof runStockPath> =>
-      runStockPath({
+    const run = (instrumented: boolean): ReturnType<typeof runStockPath> => {
+      const name = instrumented ? 'unified' : 'none';
+      return runStockPath({
         root,
         directory: 'src',
-        build,
+        instrumented,
         instrumentedSource,
-        cacheDirectory: join(directory, `${build}-cache`),
-        output: join(directory, `${build}.json`),
+        cacheDirectory: join(directory, `${name}-cache`),
+        output: join(directory, `${name}.json`),
       });
-    const stock = await run('none');
+    };
+    const stock = await run(false);
     equal(stock.error, null);
     const tests = [...stock.results.values()].reduce((total, { size }) => total + size, 0);
     context.diagnostic(`stock vitest runs ${tests} tests in ${stock.results.size} files`);
     ok(tests > 5000);
-    for (const build of ['baseline', 'mutant'] as const) {
-      const instrumented = await run(build);
-      equal(instrumented.error, null);
-      deepEqual(instrumented.failures, stock.failures);
-      deepEqual(
-        differences(resultLines(stock.results), resultLines(instrumented.results)),
-        [],
-        `the ${build} build`,
-      );
-    }
+    const unified = await run(true);
+    equal(unified.error, null);
+    deepEqual(unified.failures, stock.failures);
+    deepEqual(
+      differences(resultLines(stock.results), resultLines(unified.results)),
+      [],
+      'the unified build',
+    );
     deepEqual(differences(before, directoryState(root)), []);
   },
 );

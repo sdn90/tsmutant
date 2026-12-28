@@ -18,7 +18,7 @@ use crate::modules::project::ProjectRoot;
 
 use crate::mutants::collect::collect_sites;
 use crate::mutants::id::MutantId;
-use crate::mutants::instrument::{baseline_build, mutant_build};
+use crate::mutants::instrument::unified_build;
 use crate::mutants::site::SiteTable;
 use crate::mutants::source;
 use crate::mutants::typescript::PrintableTypeScript;
@@ -36,8 +36,7 @@ pub struct InstrumentedSource {
 #[derive(Serialize, Deserialize)]
 pub struct InstrumentedModule {
     pub id: ModuleId,
-    pub baseline: ModuleText,
-    pub mutant: ModuleText,
+    pub files: ModuleText,
     pub mutants: Option<MutantRange>,
 }
 
@@ -151,31 +150,25 @@ fn write_module(
     let allocator = Allocator::default();
     let original = parse(&allocator, id, text, *source_type)
         .map_err(|error| BuildError::Modules(vec![error]))?;
-    let write = |build: &str, program| {
+    let write = |program| {
         let printed = PrintableTypeScript::without_casts(&allocator, program).print(id.path());
         let text = ModuleText {
-            code: format!("modules/{index}.{build}.txt"),
-            map: format!("modules/{index}.{build}.map"),
+            code: format!("modules/{index}.txt"),
+            map: format!("modules/{index}.map"),
         };
         output.write(&text.code, &printed.code)?;
         output.write(&text.map, &printed.map)?;
         Ok::<_, BuildError>(text)
     };
-    let (baseline, mutant) = if let Some(range) = mutants {
+    let files = if let Some(range) = mutants {
         let sites = collect_sites(&allocator, &original, MutantId(range.first));
-        (
-            write("baseline", baseline_build(&allocator, &original, &sites))?,
-            write("mutant", mutant_build(&allocator, &original, &sites))?,
-        )
+        write(unified_build(&allocator, &original, &sites))?
     } else {
-        let without_mutants = mutant_build(&allocator, &original, &SiteTable::default());
-        let shared = write("baseline", without_mutants)?;
-        (shared.clone(), shared)
+        write(unified_build(&allocator, &original, &SiteTable::default()))?
     };
     Ok(InstrumentedModule {
         id: id.clone(),
-        baseline,
-        mutant,
+        files,
         mutants,
     })
 }

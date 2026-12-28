@@ -43,7 +43,23 @@ const loopSteps = (budget) => ({
   },
 });
 
-export const mutantSwitch = (active = 0, budget = DEFAULT_BUDGET) => seal({ active, ...loopSteps(budget) });
+export const mutantSwitch = (active = 0, budget = DEFAULT_BUDGET) =>
+  seal({
+    active,
+    record: false,
+    evalBinary: (operator, left, right) => binaryOperators[operator](left, right),
+    evalTruth: (value) => value,
+    literal(target, entries, wholeIds = []) {
+      if (active !== 0 && wholeIds.includes(active)) return {};
+      if (active === 0) return target;
+      for (const [key, id, make] of entries) {
+        if (id === active) target[key] = typeof make === 'function' ? make() : make;
+      }
+      return target;
+    },
+    spread: (...sources) => Object.assign({}, ...sources),
+    ...loopSteps(budget),
+  });
 
 export function baselineRecorder(budget = DEFAULT_BUDGET) {
   const evaluations = newCounts();
@@ -99,8 +115,15 @@ export function baselineRecorder(budget = DEFAULT_BUDGET) {
 
   return {
     ...loopSteps(budget),
+    record: true,
     reach(...ids) {
       for (let index = 0; index < ids.length; index++) count(evaluations, ids[index]);
+    },
+    evalBinary(operator, left, right, ...shadows) {
+      return this.binary(operator, left, right, ...shadows);
+    },
+    evalTruth(value, ...constants) {
+      return this.truth(value, ...constants);
     },
     binary(operator, left, right, ...shadows) {
       const value = binaryOperators[operator](left, right);

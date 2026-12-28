@@ -132,3 +132,32 @@ test('active mode returns mutated field or empty object for whole-object mutant'
   );
   deepEqual(empty, {});
 });
+
+test('late-activated whole-object mutant hides fields created during record mode', () => {
+  const state = { record: true, active: 0 };
+  const host: ObservationHost = {
+    get record() {
+      return state.record;
+    },
+    get active() {
+      return state.active;
+    },
+    defer() {},
+    observe() {},
+  };
+  const obj = observeLiteral(
+    { model: 'gpt', confirm: false },
+    [['model', 1, () => '']],
+    [99],
+    host,
+  );
+  state.record = false;
+  state.active = 99;
+  equal(obj.model, undefined);
+  equal('model' in obj, false);
+  equal('toString' in obj, true);
+  equal(typeof obj.toString, 'function');
+  deepEqual(Object.keys(obj), []);
+  equal(Object.getOwnPropertyDescriptor(obj, 'model'), undefined);
+  deepEqual({ ...obj }, {});
+});

@@ -1,8 +1,6 @@
-import { join, relative } from 'node:path';
+import { relative } from 'node:path';
 
 import type { TestProject } from 'vitest/node';
-
-import type { BuildKind } from '../build/manifest.ts';
 import { joinObservedInputs, observeConfigCode, takeObservedInputs } from '../observe/inputs.ts';
 import type { ObserverConfig } from '../observe/inputs.ts';
 import type {
@@ -125,27 +123,25 @@ export class StockLane {
   readonly #files: LaneFiles;
   #overrun: StepOverrun | undefined;
   #observation: Promise<void> | undefined;
-  #current: { readonly build: BuildKind; readonly instance: StockInstance } | undefined;
+  #current: StockInstance | undefined;
 
   constructor(files: LaneFiles) {
     this.#files = files;
     onErrorOutput((output) => this.#overrun?.read(output));
   }
 
-  async open(build: BuildKind): Promise<StockInstance> {
-    if (this.#current?.build === build) return this.#current.instance;
-    await this.close();
+  async open(): Promise<StockInstance> {
+    if (this.#current !== undefined) return this.#current;
     const { root, instrumentedSource, cacheDirectory } = this.#files;
     this.#observation ??= loadVitest(root).then(() => observeConfigCode(root));
     await this.#observation;
     const plugins = stockPathPlugins({
       root,
       instrumentedSource,
-      build,
-      cacheDirectory: join(cacheDirectory, build),
+      cacheDirectory,
     });
     const instance = await StockInstance.open(root, plugins);
-    this.#current = { build, instance };
+    this.#current = instance;
     return instance;
   }
 
@@ -216,7 +212,7 @@ export class StockLane {
     const attemptCpu = process.cpuUsage();
     try {
       const testFile = this.#testFile(command.file);
-      const instance = await this.open('mutant');
+      const instance = await this.open();
       const projects = instance.projectsOf(testFile);
       if (projects.length !== 1) {
         return {
@@ -308,7 +304,7 @@ export class StockLane {
   }
 
   async #measure(testFile: string): Promise<Attempt<BaselineOutcome>> {
-    const instance = await this.open('baseline');
+    const instance = await this.open();
     const limits = this.#files.firstBaselineLimits ?? defaultFirstBaselineLimits;
     let cost = noCost;
     let outcome = nothing;
@@ -354,7 +350,7 @@ export class StockLane {
     testFile: string,
     { mutant, selection, knownFailing, stepBudget, wallClockLimitMs }: EvidenceCommand,
   ): Promise<Attempt<EvidenceOutcome> & { readonly steps: number }> {
-    const instance = await this.open('mutant');
+    const instance = await this.open();
     const overrun = new StepOverrun();
     this.#overrun = overrun;
     let cost = noCost;
@@ -425,7 +421,7 @@ export class StockLane {
   }> {
     const unrun = (): readonly BatchMutantResult[] =>
       mutants.map(({ mutant }) => ({ mutant, outcome: null, steps: 0 }));
-    const instance = await this.open('mutant');
+    const instance = await this.open();
     const projects = instance.projectsOf(testFile);
     if (projects.length !== 1) return { results: unrun(), cost: noCost, process: clean };
     const [project] = projects;
@@ -459,7 +455,7 @@ export class StockLane {
   async close(): Promise<void> {
     const current = this.#current;
     this.#current = undefined;
-    await current?.instance.close();
+    await current?.close();
   }
 
   #inputsOf(project: TestProject, run: FileRun): ObservedInputs | undefined {

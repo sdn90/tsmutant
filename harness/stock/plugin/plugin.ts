@@ -1,6 +1,5 @@
 import type { Plugin } from 'vite';
 
-import type { BuildKind } from '../../build/manifest.ts';
 import { installedVitest } from '../installed-vitest.ts';
 import { cacheDirectoryOutsideProject } from './cache-directory.ts';
 import { completeness } from './completeness.ts';
@@ -12,12 +11,11 @@ import { pluginsInTestProjects } from './test-projects.ts';
 export interface StockPathOptions {
   readonly root?: string;
   readonly instrumentedSource: string;
-  readonly build: BuildKind;
   readonly cacheDirectory: string;
 }
 
 export function stockPathPlugins(options: StockPathOptions): Plugin[] {
-  const source = InstrumentedSource.read(options.instrumentedSource, options.build);
+  const source = InstrumentedSource.read(options.instrumentedSource);
   const vitest = installedVitest(options.root ?? process.cwd());
   const check = completeness(source, vitest);
   const inEachProject = [

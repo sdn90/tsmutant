@@ -26,7 +26,6 @@ const binary = process.env['TSMUTANT_BINARY'];
 const skip = binary === undefined && 'TSMUTANT_BINARY is not set';
 const { majorVersion } = installedVitest(import.meta.dirname);
 const skipNested = majorVersion < 5 && 'vitest 4 ignores test.projects in the config file of a project';
-const instrumentedBuilds = ['baseline', 'mutant'] as const;
 
 interface RecordedMutant {
   readonly id: number;
@@ -86,7 +85,7 @@ class Shop {
     }
     return runStockPath({
       root: this.root,
-      build: 'mutant',
+      instrumented: true,
       instrumentedSource: this.instrumentedSource,
       cacheDirectory: `${run}-cache`,
       output: `${run}.json`,
@@ -110,16 +109,14 @@ describe('the stock path plugin', { skip, concurrency: 4 }, () => {
   const shop = skip === false ? new Shop() : undefined!;
   after(() => shop?.remove());
 
-  for (const build of instrumentedBuilds) {
-    test(`the ${build} build gives the results of stock vitest`, async () => {
-      const stock = await shop.run({ build: 'none' });
-      equal(stock.results.size, 8);
-      deepEqual(failedFiles(stock), []);
-      const instrumented = await shop.run({ build });
-      equal(instrumented.error, null);
-      deepEqual(instrumented.results, stock.results);
-    });
-  }
+  test('the unified build gives the results of stock vitest', async () => {
+    const stock = await shop.run({ instrumented: false });
+    equal(stock.results.size, 8);
+    deepEqual(failedFiles(stock), []);
+    const instrumented = await shop.run({ instrumented: true });
+    equal(instrumented.error, null);
+    deepEqual(instrumented.results, stock.results);
+  });
 
   for (const pool of ['threads', 'vmThreads', 'vmForks']) {
     test(`the switch exists before the project modules in the pool ${pool}`, async () => {
@@ -188,16 +185,16 @@ describe('the stock path plugin', { skip, concurrency: 4 }, () => {
       place('src/positions.ts', 'name;'),
       place('positions/positions.test.ts', 'toBe(3)'),
     ];
-    for (const build of ['none', ...instrumentedBuilds] as const) {
+    for (const instrumented of [false, true] as const) {
       const { failures } = await shop.run({
-        build,
+        instrumented,
         settings,
         testFiles: ['positions/positions.test.ts'],
       });
       deepEqual(
         failures.map((failure) => /\(?([^\s(]+:\d+:\d+)\)?$/m.exec(failure)![1]!.replace(`${shop.root}/`, '')),
         expected,
-        build,
+        String(instrumented),
       );
     }
   });
@@ -211,7 +208,7 @@ describe('the stock path plugin', { skip, concurrency: 4 }, () => {
           id.endsWith('/src/lib/tax.ts') ? code.replace('amount + __RATE__', 'amount + __RATE__ * 10') : undefined,
       }],
     }`;
-    const stock = await shop.run({ build: 'none', settings });
+    const stock = await shop.run({ instrumented: false, settings });
     deepEqual(failedFiles(stock), ['tests/checkout.test.ts', 'tests/mocked.test.ts']);
     const instrumented = await shop.run({ settings });
     equal(instrumented.error, null);
@@ -233,18 +230,18 @@ describe('the stock path plugin', { skip, concurrency: 4 }, () => {
     match(failures.join('\n'), /src\/lib\/tax\.ts: the text in Vite is not the text that tsmutant instrumented/);
   });
 
-  test('a build does not reuse the transformed modules of the other build', async () => {
+  test('the fs module cache serves the unified build', async () => {
     const settings = `{ test: { experimental: { fsModuleCache: true } } }`;
     const cacheDirectory = join(shop.directory, 'shared-cache');
     const mutant = shop.mutant('src/lib/price.ts', 'amount / 2');
     const run = (options: Parameters<Shop['run']>[0]): ReturnType<Shop['run']> =>
       shop.run({ settings, cacheDirectory, testFiles: ['tests/checkout.test.ts'], ...options });
-    await run({ build: 'baseline' });
+    await run({ mutant: 0 });
     ok(globSync('transformed/*', { cwd: cacheDirectory }).length > 5);
-    for (const build of ['mutant', 'mutant', 'baseline'] as const) {
-      const outcome = await run({ build, ...(build === 'mutant' && { mutant }) });
+    for (const active of [mutant, mutant, 0]) {
+      const outcome = await run({ mutant: active });
       equal(outcome.error, null);
-      deepEqual(failedFiles(outcome), build === 'mutant' ? ['tests/checkout.test.ts'] : []);
+      deepEqual(failedFiles(outcome), active === mutant ? ['tests/checkout.test.ts'] : []);
     }
   });
 
@@ -394,7 +391,7 @@ test('each test project gets the instrumented source', { skip }, async (context)
       ],
     },
   }`;
-  const stock = await shop.run({ build: 'none', settings });
+  const stock = await shop.run({ instrumented: false, settings });
   equal(stock.error, null);
   deepEqual(stock.projects.toSorted(), ['@shop/named', 'inline', 'plain']);
   deepEqual([failedFiles(stock), stock.results.size], [[], 10]);
@@ -426,7 +423,7 @@ test('a test project in a config file keeps its own name and root', { skip }, as
   });
   context.after(() => shop.remove());
   const settings = `{ test: { projects: ['./src/tax/vitest.config.ts'] } }`;
-  const stock = await shop.run({ build: 'none', settings });
+  const stock = await shop.run({ instrumented: false, settings });
   deepEqual([stock.error, stock.projects], [null, ['tax rules']]);
   const instrumented = await shop.run({ settings });
   deepEqual([instrumented.error, instrumented.projects], [null, stock.projects]);
@@ -490,19 +487,19 @@ test('a loaded script that tsmutant cannot parse is named', { skip }, async (con
 test('a manifest of another shape is named at its first wrong field', () => {
   const read = (manifest: object): string => {
     try {
-      new InstrumentedSource(JSON.stringify(manifest), '/build', 'mutant');
+      new InstrumentedSource(JSON.stringify(manifest), '/build');
     } catch (error) {
       ok(error instanceof MalformedInput);
       return error.message;
     }
     return 'accepted';
   };
-  const module = { id: '/a.ts', baseline: { code: 'a', map: 'b' }, mutant: { code: 'a', map: 'b' } };
+  const module = { id: '/a.ts', files: { code: 'a', map: 'b' } };
   const manifest = { modules: [module], unparsedModules: [], mutants: [{ id: 1 }] };
   equal(read(manifest), 'accepted');
   equal(
-    read({ ...manifest, modules: [{ ...module, mutant: 'modules/0.mutant.js' }] }),
-    'modules[0].mutant: expected an object',
+    read({ ...manifest, modules: [{ ...module, files: 'modules/0.txt' }] }),
+    'modules[0].files: expected an object',
   );
   equal(read({ ...manifest, unparsedModules: undefined }), 'unparsedModules: expected a list');
   equal(read({ ...manifest, mutants: [{ id: 0 }] }), 'mutants[0].id: expected a whole number above 0');

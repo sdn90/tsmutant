@@ -1,7 +1,6 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
-import type { BuildKind } from '../../build/manifest.ts';
 import { json, list, object, positive, text } from '../../parse.ts';
 
 interface ModuleFiles {
@@ -51,27 +50,25 @@ function parseSourceMap(source: string, path: string): SourceMap {
 }
 
 export class InstrumentedSource {
-  readonly build: BuildKind;
   readonly highestMutant: number;
   readonly #modules: ReadonlyMap<string, ProjectModule>;
   readonly #realPaths = new Map<string, string | undefined>();
 
-  constructor(source: string, directory: string, build: BuildKind) {
+  constructor(source: string, directory: string) {
     const manifest = object(json(source, 'manifest'), 'manifest');
     const modules = new Map<string, ProjectModule>();
     list(object)(manifest['modules'], 'modules').forEach((entry, index) => {
       const path = `modules[${index}]`;
       const id = text(entry['id'], `${path}.id`);
-      const files = object(entry[build], `${path}.${build}`);
+      const files = object(entry['files'], `${path}.files`);
       const file = (field: string): string =>
-        join(directory, text(files[field], `${path}.${build}.${field}`));
+        join(directory, text(files[field], `${path}.files.${field}`));
       modules.set(id, { kind: 'instrumented', id, files: { code: file('code'), map: file('map') } });
     });
     for (const id of list(text)(manifest['unparsedModules'], 'unparsedModules')) {
       modules.set(id, { kind: 'unparsed', id });
     }
     const mutants = list(object)(manifest['mutants'], 'mutants');
-    this.build = build;
     this.highestMutant = mutants.reduce(
       (highest, { id }, index) => Math.max(highest, positive(id, `mutants[${index}].id`)),
       0,
@@ -79,9 +76,9 @@ export class InstrumentedSource {
     this.#modules = modules;
   }
 
-  static read(directory: string, build: BuildKind): InstrumentedSource {
+  static read(directory: string): InstrumentedSource {
     const manifest = readFileSync(join(directory, 'manifest.json'), 'utf8');
-    return new InstrumentedSource(manifest, directory, build);
+    return new InstrumentedSource(manifest, directory);
   }
 
   moduleAt(path: string): ProjectModule | undefined {

@@ -40,7 +40,7 @@ try {
   await serve(
     Number(required(values.port, 'port')),
     {
-      start: () => lane.open('baseline'),
+      start: () => lane.open(),
       baseline: (command) => lane.baseline(command),
       evidence: (command) => lane.evidence(command),
       evidenceBatch: (command) => lane.evidenceBatch(command),

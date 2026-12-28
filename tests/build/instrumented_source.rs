@@ -40,19 +40,14 @@ fn each_script_of_the_project_is_instrumented_or_named_as_unparsed() {
 }
 
 #[test]
-fn a_mutated_module_keeps_its_types_and_has_a_text_for_each_build() {
+fn a_mutated_module_keeps_its_types_and_has_a_unified_text() {
     let project = Project::new(&SOURCES);
     let build = instrumented(&project);
     let module = build.module("/src/a.ts");
     assert_eq!(module["mutants"], json!({ "first": 1, "count": 1 }));
-    let (baseline, mutant) = (&module["baseline"], &module["mutant"]);
-    let mutant = build.text(&mutant["code"]);
-    assert!(mutant.contains("a: boolean = __tsmutant.active === 1 ?"));
-    assert!(
-        build
-            .text(&baseline["code"])
-            .contains("__tsmutant.reach(1)")
-    );
+    let text = build.text(&module["files"]["code"]);
+    assert!(text.contains("a: boolean = __tsmutant.active === 1 ?"));
+    assert!(text.contains("__tsmutant.reach(1)"));
 }
 
 #[test]
@@ -60,8 +55,7 @@ fn a_loop_outside_the_mutated_files_counts_its_steps() {
     let project = Project::new(&SOURCES);
     let build = instrumented(&project);
     let module = build.module("/scripts/repeat.mjs");
-    assert_eq!(module["baseline"], module["mutant"]);
-    let text = build.text(&module["mutant"]["code"]);
+    let text = build.text(&module["files"]["code"]);
     assert!(text.contains("++__tsmutant.steps > __tsmutant.budget"));
 }
 
@@ -70,7 +64,7 @@ fn the_source_map_holds_the_text_that_was_read() {
     let source = "\u{feff}export const a = 'é😀';\r\n";
     let project = Project::new(&[("src/a.ts", source)]);
     let build = instrumented(&project);
-    let map = build.text(&build.module("/src/a.ts")["mutant"]["map"]);
+    let map = build.text(&build.module("/src/a.ts")["files"]["map"]);
     let map: Value = serde_json::from_str(&map).unwrap();
     assert_eq!(map["sourcesContent"], json!([source]));
 }

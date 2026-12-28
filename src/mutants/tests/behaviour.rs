@@ -144,3 +144,26 @@ fn the_cases_cover_each_site_kind_and_each_mutator() {
     assert_eq!(mutators.first(), Some(&Mutator::ArithmeticOperator));
     assert_eq!(mutators.len(), Mutator::UpdateOperator as usize + 1);
 }
+
+#[test]
+fn unified_build_avoids_exponential_blowup_on_nested_binary_expressions() {
+    use crate::mutants::instrument::unified_build;
+    let mut expr = String::from("x");
+    for n in 1..=30 {
+        expr = format!("({expr} + {n})");
+    }
+    let source = format!("export const deep = (x: number) => {expr};");
+    let arena = Allocator::default();
+    let program = parse_as(&arena, &source, true);
+    let table = sites(&arena, &program);
+    let built = unified_build(&arena, &program, &table);
+    let printed = crate::mutants::source::print(&built);
+    assert!(printed.len() < 50_000, "unexpected size: {}", printed.len());
+    let reports = compare_builds(&[Fixture {
+        name: "deep binary",
+        mode: Mode::Module,
+        source: format!("const x = input; {expr};"),
+        inputs: vec!["0".into(), "7".into()],
+    }]);
+    assert_no_violation("deep binary", &reports);
+}

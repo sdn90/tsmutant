@@ -9,7 +9,7 @@ use oxc::semantic::SemanticBuilder;
 use oxc::transformer::{TransformOptions, Transformer};
 use serde_json::{Value, json};
 
-use crate::mutants::instrument::{baseline_build, mutant_build};
+use crate::mutants::instrument::{baseline_build, mutant_build, unified_build};
 use crate::mutants::reference::reference_mutant;
 use crate::mutants::source;
 use crate::mutants::tests::sources::{parse_as, sites};
@@ -86,6 +86,7 @@ fn request(fixture: &Fixture<'_>) -> (Value, Vec<String>) {
         "original": javascript(&arena, &program),
         "mutant": javascript(&arena, &mutant_build(&arena, &program, &table)),
         "baseline": javascript(&arena, &baseline_build(&arena, &program, &table)),
+        "unified": javascript(&arena, &unified_build(&arena, &program, &table)),
         "references": references,
     });
     (request, descriptions)

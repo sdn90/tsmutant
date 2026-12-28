@@ -7,7 +7,6 @@ import { pathToFileURL } from 'node:url';
 import type { Plugin } from 'vite';
 import type {} from 'vitest/config';
 
-import type { BuildKind } from '../build/manifest.ts';
 import { stockPathPlugins } from '../stock/plugin/plugin.ts';
 import { vitestDirectory } from '../vitest/location.ts';
 import { readStockResults } from './stock-results.ts';
@@ -15,7 +14,7 @@ import type { StockResults } from './stock-results.ts';
 
 interface StockPathRequest {
   readonly root: string;
-  readonly build: BuildKind | 'none';
+  readonly instrumented: boolean;
   readonly instrumentedSource: string;
   readonly cacheDirectory: string;
   readonly output: string;
@@ -78,10 +77,10 @@ export async function runStockPath(request: StockPathRequest): Promise<StockPath
 }
 
 async function run(request: StockPathRequest): Promise<void> {
-  const { root, build, config, directory, pool, output, testFiles = [] } = request;
+  const { root, instrumented, config, directory, pool, output, testFiles = [] } = request;
   const entry = pathToFileURL(join(vitestDirectory(root), 'dist/node.js')).href;
   const { createVitest } = (await import(entry)) as typeof import('vitest/node');
-  const plugins = build === 'none' ? [] : [activeMutant(), ...stockPathPlugins({ ...request, build })];
+  const plugins = instrumented ? [activeMutant(), ...stockPathPlugins(request)] : [];
   let end: Pick<StockPathOutcome, 'projects' | 'error'> = { projects: [], error: null };
   try {
     const vitest = await createVitest(
@@ -95,7 +94,7 @@ async function run(request: StockPathRequest): Promise<void> {
         ...(directory !== undefined && { dir: join(root, directory) }),
         ...(pool !== undefined && { pool }),
       },
-      { plugins, ...(build === 'none' && { cacheDir: request.cacheDirectory }) },
+      { plugins, ...(!instrumented && { cacheDir: request.cacheDirectory }) },
     );
     end = { projects: vitest.projects.map(({ name }) => name), error: null };
     try {

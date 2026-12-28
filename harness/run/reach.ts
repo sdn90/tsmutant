@@ -1,11 +1,11 @@
 import type { MutantId } from '../protocol.ts';
 
-type Shadow = MutantId | string | boolean;
+export type Shadow = MutantId | string | boolean;
 
 const isComparable = (value: unknown): boolean =>
   typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean';
 
-function evaluate(operator: string, left: any, right: any): unknown {
+export function applyBinary(operator: string, left: any, right: any): unknown {
   switch (operator) {
     case '+':
       return left + right;
@@ -110,11 +110,11 @@ export class ReachRecorder {
     right: unknown,
     ...shadows: Shadow[]
   ): unknown => {
-    const value = evaluate(operator, left, right);
+    const value = applyBinary(operator, left, right);
     if (isComparable(left) && isComparable(right)) {
       for (let index = 0; index < shadows.length; index += 2) {
         const shadow = shadows[index + 1];
-        const mutated = typeof shadow === 'string' ? evaluate(shadow, left, right) : shadow;
+        const mutated = typeof shadow === 'string' ? applyBinary(shadow, left, right) : shadow;
         if (Object.is(value, mutated)) this.#add(this.#equalValues, shadows[index] as MutantId);
       }
     }

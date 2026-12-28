@@ -1,4 +1,4 @@
-import { build, highestMutant } from 'virtual:tsmutant/build';
+import { highestMutant } from 'virtual:tsmutant/build';
 import { inject, TestRunner } from 'vitest';
 
 import {
@@ -66,9 +66,6 @@ const plan = inject('tsmutantRun') as RunPlan | undefined;
 
 if (plan !== undefined) {
   observeInputsOfRun(plan);
-  if ((plan.kind === 'baseline') !== (build === 'baseline')) {
-    throw new Error(`The ${build} build cannot do a run of the kind ${plan.kind}`);
-  }
   const { file } = TestRunner.getCurrentSuite();
   if (file === undefined) throw new Error('vitest gave no test file to its setup files');
   const record =
