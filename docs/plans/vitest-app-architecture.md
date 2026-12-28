@@ -1,0 +1,27 @@
+# Vitest App Architecture Plan
+
+Direction: freeze the fast loop for pure Node unit tests (zero new Vite/Vitest parity features), and build real-world Vite/Vitest app support on real Vitest + runtime-observed caching + owned `fork()` snapshots.
+
+## Track A — Done (`feat/track-a-architecture`, base `92ae437`)
+
+| Item | Status | Commit | Summary |
+| --- | --- | --- | --- |
+| Vite-driven auto `--mutate` & Vitest 5 layout guard | Done | `1d69698` | `find_auto_source_files` unions `vitest_imports`, Rust import graph, `--diff` files, and `src/**` (filtered by helpers and `coverage.exclude`) instead of short-circuiting on `src/**`. Fixes `pim` (`1,132 -> 3,569` mutants including `server/domain.ts`). Refuses fast loop when Vitest 5 lacks `dist/browser.js` or `dist/runtime.js`. |
+| Per-test repeatability | Done | `1c67815` | Splits `CompletedRun::behaves_like` into `has_same_structure_as` + `unrepeatable_tests_against`. Deterministic sibling tests keep subset coverage `[det, unrep...]` while unreached imported mutants cover `[unrep...]`; `can_batch_mutant` and `RecordedBaseline::of` reject files with any unrepeatable test; `Reach::widen_to` takes max steps and unions mutant sets. |
+| Runtime-observed cache keys | Done | `b6d7e9e` | `harness/observe/inputs.ts` observes `process.env` reads (`envAll` on `ownKeys`), `process.loadEnvFile`, `node:fs`/`node:fs/promises`, `process.dlopen`, `node:sqlite`, and external-effect calls (`fetch`, `WebSocket`, `http`/`https`/`net`/`tls`/`dgram`/`dns`, `child_process`, `worker_threads`). Removes static `BuiltinReachesOutside` and `NameReachesOutside` refusals from `cache/key.rs`. Two-level store key `<base_key>-<observed_digest>` under format `tsmutant results 2`. |
+
+### Track A Follow-ups (Not Blocking)
+
+- `tsmutant mutants <project>` in `src/cli.rs` still defaults to `src/**` instead of sharing the auto-discovery union used by `tsmutant run`.
+- `docs/design.md` ("The result cache" and repeatability text at line 40) and `README.md` (`--mutate` default) need updating to match Track A behavior.
+- Stock files still include non-graph project files in their base key (so a `README.md` edit invalidates stock files while module edits stay scoped).
+- `vmThreads`, `vmForks`, and Workers-runtime pools currently refuse caching because the observer cannot run inside them.
+- `observe/inputs.ts` does not observe native file reads inside third-party plugins, `util.inspect(process.env)`, or `$VAR` expansion inside `.env` files.
+
+## Track B — Pending
+
+| Item | Status | Scope |
+| --- | --- | --- |
+| Single 3-mode build | Pending | Replace separate `baseline_build` and `mutant_build` with one build (`record ? helper : ternary`) so stock Vitest opens once per lane. |
+| Owned Vitest `fork()` worker & per-test snapshots | Pending | Move `fork()` onto an owned `PoolWorker` over a private per-process socket, forking before test `k` with null-branch (`active = 0`) control. Delete `harness/stock/pool/renewal/` and `silenceChildIpc()`. |
+| Multi-project `SpecId` | Pending | Key specs by `(path, project, pool, env, configDigest)` so `test.projects` workspaces run natively without collapsing projects. |
