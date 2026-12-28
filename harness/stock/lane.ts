@@ -22,6 +22,7 @@ import type {
   VisitTrialReply,
 } from '../protocol.ts';
 import { combine, reachNothing } from '../run/baseline.ts';
+import { applyBinary } from '../run/reach.ts';
 import type { BaselineSwitch } from '../run/switch.ts';
 import { loadVitest, StockInstance } from './instance.ts';
 import type { FileRun, RunLimits } from './instance.ts';
@@ -29,9 +30,11 @@ import { stockPathPlugins } from './plugin/plugin.ts';
 import type { RunPlan } from './run/plan.ts';
 import { onErrorOutput, StepOverrun } from './step-overrun.ts';
 
+export type LaneTestFile = string | { readonly path: string; readonly project?: string | undefined };
+
 export interface LaneFiles {
   readonly root: string;
-  readonly testFiles: ReadonlyMap<number, string>;
+  readonly testFiles: ReadonlyMap<number, LaneTestFile>;
   readonly instrumentedSource: string;
   readonly cacheDirectory: string;
   readonly firstBaselineLimits?: RunLimits;
@@ -88,6 +91,48 @@ const joined = (left: CompletedBaseline, right: CompletedBaseline): CompletedBas
   fileErrors: [...left.fileErrors, ...right.fileErrors],
 });
 
+const globalSetupSwitch = (): BaselineSwitch => {
+  const sw: BaselineSwitch = {
+    record: true,
+    active: 0,
+    steps: 0,
+    budget: Number.POSITIVE_INFINITY,
+    evaluations: 0,
+    timers: 0,
+    overBudget: () => {
+      throw new Error('globalSetup has no step budget');
+    },
+    reach: () => {
+      sw.evaluations += 1;
+    },
+    binary: (operator, left, right) => {
+      sw.evaluations += 1;
+      return applyBinary(operator, left, right);
+    },
+    truth: (value) => {
+      sw.evaluations += 1;
+      return value;
+    },
+    defer: () => {
+      sw.evaluations += 1;
+    },
+    observe: () => {
+      sw.evaluations += 1;
+    },
+    evalBinary: (operator, left, right) => {
+      sw.evaluations += 1;
+      return applyBinary(operator, left, right);
+    },
+    evalTruth: (value) => {
+      sw.evaluations += 1;
+      return value;
+    },
+    literal: (target) => target,
+    spread: (...sources) => Object.assign({}, ...sources) as Record<PropertyKey, unknown>,
+  };
+  return sw;
+};
+
 const reachesMutantsInGlobalSetup = (): boolean => {
   const { __tsmutant: mutantSwitch } = globalThis as { __tsmutant?: BaselineSwitch };
   return mutantSwitch !== undefined && mutantSwitch.evaluations > 0;
@@ -135,6 +180,7 @@ export class StockLane {
     const { root, instrumentedSource, cacheDirectory } = this.#files;
     this.#observation ??= loadVitest(root).then(() => observeConfigCode(root));
     await this.#observation;
+    Object.assign(globalThis, { __tsmutant: globalSetupSwitch() });
     const plugins = stockPathPlugins({
       root,
       instrumentedSource,
@@ -147,7 +193,7 @@ export class StockLane {
 
   async baseline({ request, file }: BaselineCommand): Promise<BaselineReply> {
     const { outcome, observed, cost, process } = await this.#attempt<BaselineOutcome>(() =>
-      this.#measure(this.#testFile(file)),
+      this.#measure(this.#target(file)),
     );
     return { kind: 'baseline', request, outcome, ...processorUse(cost), process, observed };
   }
@@ -155,7 +201,7 @@ export class StockLane {
   async evidence(command: EvidenceCommand): Promise<EvidenceReply> {
     let steps = 0;
     const { outcome, observed, cost, process } = await this.#attempt<EvidenceOutcome>(async () => {
-      const result = await this.#judge(this.#testFile(command.file), command);
+      const result = await this.#judge(this.#target(command.file), command);
       steps = result.steps;
       return result;
     });
@@ -177,7 +223,7 @@ export class StockLane {
       command.mutants.map(({ mutant }) => ({ mutant, outcome: null, steps: 0 }));
     try {
       const { results, observed, cost, process } = await this.#judgeBatch(
-        this.#testFile(command.file),
+        this.#target(command.file),
         command,
       );
       return {
@@ -211,9 +257,9 @@ export class StockLane {
     const started = performance.now();
     const attemptCpu = process.cpuUsage();
     try {
-      const testFile = this.#testFile(command.file);
+      const target = this.#target(command.file);
       const instance = await this.open();
-      const projects = instance.projectsOf(testFile);
+      const projects = this.#projectsFor(instance, target);
       if (projects.length !== 1) {
         return {
           kind: 'visit',
@@ -238,7 +284,7 @@ export class StockLane {
       const sumLimits = command.trials.reduce((sum, trial) => sum + trial.wallClockLimitMs, 0);
       const totalLimitMs = Math.max(30_000, sumLimits * 2 + loadGraceMs);
       const laneCpu = process.cpuUsage();
-      const run = await instance.run(project!, testFile, plan, {
+      const run = await instance.run(project!, target.path, plan, {
         loadMs: totalLimitMs,
         testsMs: totalLimitMs,
       });
@@ -301,14 +347,14 @@ export class StockLane {
     }
   }
 
-  async #measure(testFile: string): Promise<Attempt<BaselineOutcome>> {
+  async #measure(target: { readonly path: string; readonly project?: string | undefined }): Promise<Attempt<BaselineOutcome>> {
     const instance = await this.open();
     const limits = this.#files.firstBaselineLimits ?? defaultFirstBaselineLimits;
     let cost = noCost;
     let outcome = nothing;
     let observed: ObservedInputs | undefined = joinObservedInputs();
     const earlierTests: TestId[] = [];
-    const projects = instance.projectsOf(testFile);
+    const projects = this.#projectsFor(instance, target);
     for (const [index, project] of projects.entries()) {
       const isLastProject = index === projects.length - 1;
       const plan: RunPlan = {
@@ -318,9 +364,9 @@ export class StockLane {
         observer: this.#observerOf(project),
       };
       const laneCpu = process.cpuUsage();
-      const first = await instance.run(project, testFile, plan, limits);
+      const first = await instance.run(project, target.path, plan, limits);
       const isBlocked = first.kind === 'stopped' && first.vitest === 'usable';
-      const run = isBlocked ? await instance.run(project, testFile, plan, undefined) : first;
+      const run = isBlocked ? await instance.run(project, target.path, plan, undefined) : first;
       cost = addCost(cost, run, process.cpuUsage(laneCpu));
       observed = joinedInputs(observed, this.#inputsOf(project, run));
       if (run.kind === 'stopped') {
@@ -345,7 +391,7 @@ export class StockLane {
   }
 
   async #judge(
-    testFile: string,
+    target: { readonly path: string; readonly project?: string | undefined },
     { mutant, selection, knownFailing, stepBudget, wallClockLimitMs }: EvidenceCommand,
   ): Promise<Attempt<EvidenceOutcome> & { readonly steps: number }> {
     const instance = await this.open();
@@ -355,7 +401,7 @@ export class StockLane {
     let steps = 0;
     let observed: ObservedInputs | undefined = joinObservedInputs();
     const earlierTests: TestId[] = [];
-    const projects = instance.projectsOf(testFile);
+    const projects = this.#projectsFor(instance, target);
     for (const [index, project] of projects.entries()) {
       const plan: RunPlan = {
         kind: 'evidence',
@@ -372,7 +418,7 @@ export class StockLane {
         const laneCpu = process.cpuUsage();
         const limitMs = Math.max(1, wallClockLimitMs - cost.wallMs);
         const limits = { loadMs: limitMs + loadGraceMs, testsMs: limitMs };
-        const run = await instance.run(project, testFile, plan, limits);
+        const run = await instance.run(project, target.path, plan, limits);
         cost = addCost(cost, run, process.cpuUsage(laneCpu));
         return run;
       };
@@ -409,7 +455,7 @@ export class StockLane {
   }
 
   async #judgeBatch(
-    testFile: string,
+    target: { readonly path: string; readonly project?: string | undefined },
     { mutants, wallClockLimitMs }: EvidenceBatchCommand,
   ): Promise<{
     readonly results: readonly BatchMutantResult[];
@@ -420,7 +466,7 @@ export class StockLane {
     const unrun = (): readonly BatchMutantResult[] =>
       mutants.map(({ mutant }) => ({ mutant, outcome: null, steps: 0 }));
     const instance = await this.open();
-    const projects = instance.projectsOf(testFile);
+    const projects = this.#projectsFor(instance, target);
     if (projects.length !== 1) return { results: unrun(), cost: noCost, process: clean };
     const [project] = projects;
     const overrun = new StepOverrun();
@@ -435,7 +481,7 @@ export class StockLane {
     };
     const laneCpu = process.cpuUsage();
     const limits = { loadMs: wallClockLimitMs + loadGraceMs, testsMs: wallClockLimitMs };
-    const run = await instance.run(project!, testFile, plan, limits);
+    const run = await instance.run(project!, target.path, plan, limits);
     const cost = addCost(noCost, run, process.cpuUsage(laneCpu));
     if (run.kind === 'stopped') {
       return { results: unrun(), cost, process: run.vitest === 'stuck' ? stuck : clean };
@@ -470,9 +516,18 @@ export class StockLane {
     };
   }
 
-  #testFile(file: number): string {
-    const path = this.#files.testFiles.get(file);
-    if (path === undefined) throw new Error(`The build has no test file ${file}`);
-    return path;
+  #target(file: number): { readonly path: string; readonly project?: string | undefined } {
+    const entry = this.#files.testFiles.get(file);
+    if (entry === undefined) throw new Error(`The build has no test file ${file}`);
+    return typeof entry === 'string' ? { path: entry } : entry;
+  }
+
+  #projectsFor(
+    instance: StockInstance,
+    target: { readonly path: string; readonly project?: string | undefined },
+  ): readonly TestProject[] {
+    return target.project !== undefined
+      ? [instance.projectOf(target.path, target.project)]
+      : instance.projectsOf(target.path);
   }
 }

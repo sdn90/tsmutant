@@ -10,7 +10,8 @@ use crate::workers::error::WorkerError;
 use crate::workers::files::HarnessFiles;
 use crate::workers::run_loop::LoopChoice;
 use crate::workers::settings::{
-    CoverageGlobs, StockLoads, StockSettings, resolve_settings, resolve_stock_settings,
+    CoverageGlobs, StockLoads, StockSettings, StockSpecEntry, resolve_settings,
+    resolve_stock_settings,
 };
 
 pub struct RunSettings {
@@ -21,6 +22,7 @@ pub struct RunSettings {
 
 pub struct ResolvedSuite {
     pub test_files: Vec<PathBuf>,
+    pub specs: Vec<StockSpecEntry>,
     pub fast_setup_files: Vec<PathBuf>,
     pub coverage: CoverageGlobs,
     pub aliases: Vec<ModuleAlias>,
@@ -56,12 +58,14 @@ impl RunSettings {
         let all_in_stock = |reason| {
             let StockSettings {
                 test_files,
+                specs,
                 loads,
                 coverage,
             } = resolve_stock_settings(&self.harness, project, &self.stock, None)?;
             let plan = RoutePlan::AllInStock { loads, reason };
             Ok(ResolvedSuite {
                 test_files,
+                specs,
                 fast_setup_files: vec![],
                 coverage,
                 aliases: vec![],
@@ -95,6 +99,7 @@ impl RunSettings {
         };
         Ok(ResolvedSuite {
             test_files: settings.test_files,
+            specs: vec![],
             fast_setup_files: settings.setup_files,
             coverage: CoverageGlobs {
                 include: settings.coverage_include,

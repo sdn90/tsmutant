@@ -13,7 +13,7 @@ use crate::cache::record::{FileRecord, RecordedBaseline};
 use crate::cache::refusal::Refusal;
 use crate::cache::store::RecordStore;
 use crate::modules::build::ProjectBuild;
-use crate::modules::manifest::ModuleId;
+use crate::modules::manifest::TestFileRecord;
 use crate::modules::project::ProjectRoot;
 use crate::suite::file::TestFileId;
 use crate::workers::settings::StockLoads;
@@ -89,7 +89,7 @@ impl<'r> ResultCache<'r> {
             .par_iter()
             .filter_map(|(&file, key)| {
                 let base_key = *key.as_ref().ok()?;
-                let record = self.store.find(self.module_of(file), base_key, |record| {
+                let record = self.store.find(self.record_of(file), base_key, |record| {
                     let digest = self
                         .inputs
                         .observed_digest(&record.observed, &project_entries);
@@ -150,7 +150,7 @@ impl<'r> ResultCache<'r> {
                 let record = FileRecord::new(recorded, outcomes, &self.numbers[&file])?;
                 let written = self
                     .store
-                    .write(self.module_of(file), base_key, digest, &record);
+                    .write(self.record_of(file), base_key, digest, &record);
                 Some((file, Ok(written)))
             })
             .collect();
@@ -166,8 +166,8 @@ impl<'r> ResultCache<'r> {
         results
     }
 
-    fn module_of(&self, file: TestFileId) -> &'r ModuleId {
-        &self.build.manifest.test_files[file.0 as usize].module
+    fn record_of(&self, file: TestFileId) -> &'r TestFileRecord {
+        &self.build.manifest.test_files[file.0 as usize]
     }
 
     pub fn refusals(&self) -> impl Iterator<Item = (TestFileId, &Refusal)> {

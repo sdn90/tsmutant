@@ -426,7 +426,8 @@ test(
     equal(reply.trials.length, 2);
     equal(reply.trials[0]!.outcome.kind, 'failed');
     equal(reply.trials[1]!.outcome.kind, 'failed');
-    ok(reply.wallMs < 700, `expected trunk test to run once, wallMs=${reply.wallMs}`);
+    ok(reply.trials[0]!.wallMs < 200, `expected trial 0 to skip slow test 1, wallMs=${reply.trials[0]!.wallMs}`);
+    ok(reply.trials[1]!.wallMs < 200, `expected trial 1 to skip slow test 1, wallMs=${reply.trials[1]!.wallMs}`);
   },
 );
 

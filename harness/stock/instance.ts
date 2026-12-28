@@ -129,6 +129,7 @@ export async function projectsOfTestFiles(
 export class StockInstance {
   readonly #opened: OpenedVitest;
   readonly #projects: ReadonlyMap<string, readonly TestProject[]>;
+  readonly #byProject: ReadonlyMap<string, TestProject>;
   readonly #pools = new Map<TestProject, Promise<PoolChoice>>();
 
   private constructor(
@@ -137,6 +138,13 @@ export class StockInstance {
   ) {
     this.#opened = opened;
     this.#projects = projects;
+    const byProject = new Map<string, TestProject>();
+    for (const [testFile, list] of projects) {
+      for (const project of list) {
+        byProject.set(`${testFile}\0${project.name}`, project);
+      }
+    }
+    this.#byProject = byProject;
   }
 
   static async open(root: string, plugins: readonly Plugin[]): Promise<StockInstance> {
@@ -148,6 +156,14 @@ export class StockInstance {
     const projects = this.#projects.get(testFile);
     if (projects === undefined) throw new Error(`No vitest project has the test file ${testFile}`);
     return projects;
+  }
+
+  projectOf(testFile: string, projectName: string): TestProject {
+    const project = this.#byProject.get(`${testFile}\0${projectName}`);
+    if (project === undefined) {
+      throw new Error(`No vitest project "${projectName}" has the test file ${testFile}`);
+    }
+    return project;
   }
 
   async run(

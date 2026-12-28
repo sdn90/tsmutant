@@ -16,11 +16,11 @@ use crate::modules::closure::ImportClosure;
 use crate::modules::discovery::entries_below;
 use crate::modules::graph::{GraphModule, ModuleContent, ModuleGraph};
 use crate::modules::javascript::UnusedImports;
-use crate::modules::manifest::{DependencyTarget, ModuleId};
+use crate::modules::manifest::{DependencyTarget, ModuleId, TestFileRecord};
 use crate::modules::project::{ProjectRoot, is_installed};
 use crate::suite::file::TestFileId;
 use crate::workers::protocol::ObservedInputs;
-use crate::workers::settings::{LoadedModules, StockLoads};
+use crate::workers::settings::{LoadedModules, StockLoads, StockSpecLoad};
 
 pub type FileKeys = BTreeMap<TestFileId, Result<Digest, Refusal>>;
 
@@ -64,8 +64,17 @@ impl<'r> KeyInputs<'r> {
                 (&record.id, digest)
             })
             .collect();
-        let setup_paths = stock.as_ref().map_or(&[][..], |loads| &loads.setup_files);
-        let setup_files = read_setup_files(project, setup_paths, &modules);
+        let setup_paths: Vec<PathBuf> = stock
+            .as_ref()
+            .map(|loads| {
+                let mut paths: BTreeSet<PathBuf> = loads.setup_files.iter().cloned().collect();
+                for spec in loads.by_spec.values() {
+                    paths.extend(spec.setup_files.iter().cloned());
+                }
+                paths.into_iter().collect()
+            })
+            .unwrap_or_default();
+        let setup_files = read_setup_files(project, &setup_paths, &modules);
         Self {
             project,
             build,
@@ -130,11 +139,19 @@ impl<'r> KeyInputs<'r> {
     }
 
     fn base_key(&self, file: TestFileId, shared: &SharedDigests<'_>) -> Result<Digest, Refusal> {
-        let test_file = self.module_of(file).path();
+        let record = self.record_of(file);
+        let test_file = record.module.path();
         let mut key = FieldHasher::default();
         key.add_digest(shared.common)
             .add(test_file.as_os_str().as_encoded_bytes())
             .add_digest(inputs::file(test_file)?);
+        if let Some(spec) = &record.spec {
+            key.add("spec")
+                .add(&spec.project)
+                .add(&spec.pool)
+                .add(&spec.environment)
+                .add(&spec.config_digest);
+        }
         match inputs::optional_file(&snapshot_of(test_file))? {
             Some(snapshot) => key.add("snapshot").add(snapshot),
             None => key.add("no snapshot"),
@@ -195,7 +212,10 @@ impl<'r> KeyInputs<'r> {
         let Some(stock) = &self.stock else {
             return Ok(());
         };
-        if stock.has_global_setup {
+        let has_global_setup = self
+            .spec_load(file)
+            .map_or(stock.has_global_setup, |spec| spec.has_global_setup);
+        if has_global_setup {
             return Err(Refusal::GlobalSetup);
         }
         if let Some(refusal) = self.setup_files_of(file).find_map(|it| it.as_ref().err()) {
@@ -208,20 +228,36 @@ impl<'r> KeyInputs<'r> {
         }
     }
 
+    fn spec_load(&self, file: TestFileId) -> Option<&StockSpecLoad> {
+        self.stock.as_ref()?.of_record(self.record_of(file))
+    }
+
     fn loaded_by_vitest(&self, file: TestFileId) -> Option<&[ModuleId]> {
         let loads = self.stock.as_ref()?;
-        match loads.by_test_file.get(self.module_of(file).path())? {
+        let loaded = self
+            .spec_load(file)
+            .map(|spec| &spec.imports)
+            .or_else(|| loads.by_test_file.get(self.module_of(file).path()))?;
+        match loaded {
             LoadedModules::Modules { modules } => Some(modules),
             LoadedModules::Unknown => None,
         }
     }
 
     fn setup_files_of(&self, file: TestFileId) -> impl Iterator<Item = &SetupFileResult> {
-        let loaded = self.loaded_by_vitest(file);
+        let spec_setup_files = self.spec_load(file).map(|spec| &spec.setup_files);
+        let loaded = if spec_setup_files.is_some() {
+            None
+        } else {
+            self.loaded_by_vitest(file)
+        };
         self.setup_files
             .iter()
-            .filter(move |(path, _)| {
-                loaded.is_none_or(|modules| modules.iter().any(|id| id.path() == path.as_path()))
+            .filter(move |(path, _)| match spec_setup_files {
+                Some(files) => files.contains(path),
+                None => {
+                    loaded.is_none_or(|modules| modules.iter().any(|id| id.path() == path.as_path()))
+                }
             })
             .map(|(_, setup_file)| setup_file)
     }
@@ -234,8 +270,12 @@ impl<'r> KeyInputs<'r> {
             .collect()
     }
 
+    fn record_of(&self, file: TestFileId) -> &'r TestFileRecord {
+        &self.build.manifest.test_files[file.0 as usize]
+    }
+
     fn module_of(&self, file: TestFileId) -> &'r ModuleId {
-        &self.build.manifest.test_files[file.0 as usize].module
+        &self.record_of(file).module
     }
 
     fn import_closure(&self, file: TestFileId) -> &'r ImportClosure {

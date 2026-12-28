@@ -13,6 +13,8 @@ import type {
   EvidenceCommand,
   EvidenceReply,
   Reply,
+  VisitCommand,
+  VisitReply,
 } from '../protocol.ts';
 
 const harness = join(import.meta.dirname, '..');
@@ -88,6 +90,11 @@ export class WorkerClient {
   ): Promise<EvidenceBatchReply> {
     this.sendLine(JSON.stringify({ kind: 'evidence-batch', request: ++this.#request, ...command }));
     return (await this.#receive()) as EvidenceBatchReply;
+  }
+
+  async visit(command: Omit<VisitCommand, 'kind' | 'request'>): Promise<VisitReply> {
+    this.sendLine(JSON.stringify({ kind: 'visit', request: ++this.#request, ...command }));
+    return (await this.#receive()) as VisitReply;
   }
 
   sendLine(line: string): void {

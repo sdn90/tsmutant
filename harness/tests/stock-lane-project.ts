@@ -21,6 +21,8 @@ import type {
   EvidenceBatchReply,
   EvidenceCommand,
   EvidenceReply,
+  VisitReply,
+  VisitTrial,
 } from '../protocol.ts';
 import type { RunLimits } from '../stock/instance.ts';
 import { StockLane } from '../stock/lane.ts';
@@ -104,20 +106,30 @@ export class StockProject {
     }
     return JSON.parse(readFileSync(join(this.#build, 'manifest.json'), 'utf8')) as {
       readonly mutants: readonly RecordedMutant[];
-      readonly testFiles: readonly { readonly id: number; readonly module: string }[];
+      readonly testFiles: readonly {
+        readonly id: number;
+        readonly module: string;
+        readonly spec?: { readonly project: string };
+      }[];
     };
   }
 
   async baselineWithLimits(testFile: string, firstBaselineLimits: RunLimits): Promise<BaselineReply> {
     const { testFiles } = this.#makeBuilds();
-    const { id } = testFiles.find(({ module }) => this.#nameOf(module) === testFile)!;
+    const { id, spec } = testFiles.find(({ module }) => this.#nameOf(module) === testFile)!;
     const lane = new StockLane({
       root: this.root,
-      testFiles: new Map(testFiles.map((file) => [file.id, file.module])),
+      testFiles: new Map(
+        testFiles.map((file) => [
+          file.id,
+          { path: file.module, project: file.spec?.project },
+        ]),
+      ),
       instrumentedSource: this.#instrumented,
       cacheDirectory: join(this.directory, 'lane'),
       firstBaselineLimits,
     });
+    void spec;
     try {
       return await lane.baseline({ kind: 'baseline', request: 1, file: id });
     } finally {
@@ -130,9 +142,15 @@ export class StockProject {
     const { mutants, testFiles } = this.#makeBuilds();
     const client = await WorkerClient.startStock(this.#build, this.#instrumented);
     context.after(() => client.stop());
+    const map = new Map<string, number>();
+    for (const { id, module, spec } of testFiles) {
+      const name = this.#nameOf(module);
+      if (spec !== undefined) map.set(`${name}\0${spec.project}`, id);
+      if (!map.has(name)) map.set(name, id);
+    }
     return new LaneClient(
       client,
-      new Map(testFiles.map(({ id, module }) => [this.#nameOf(module), id])),
+      map,
       mutants.map((mutant) => ({ ...mutant, module: this.#nameOf(mutant.module) })),
     );
   }
@@ -172,29 +190,35 @@ export class LaneClient {
     return this.#mutants.find(({ id }) => id === mutant)!.start;
   }
 
-  #file(testFile: string): number {
-    const file = this.#testFiles.get(testFile);
-    if (file === undefined) throw new Error(`No test file ${testFile}`);
+  #file(testFile: string, project?: string): number {
+    const key = project === undefined ? testFile : `${testFile}\0${project}`;
+    const file = this.#testFiles.get(key);
+    if (file === undefined) {
+      throw new Error(
+        project === undefined ? `No test file ${testFile}` : `No test file ${testFile} in ${project}`,
+      );
+    }
     return file;
   }
 
-  async measure(testFile: string): Promise<CompletedBaseline> {
-    const { outcome } = await this.client.baseline(this.#file(testFile));
+  async measure(testFile: string, project?: string): Promise<CompletedBaseline> {
+    const { outcome } = await this.client.baseline(this.#file(testFile, project));
     if (outcome.kind !== 'completed') throw new Error(outcome.reason);
     return outcome;
   }
 
-  baselineReply(testFile: string): ReturnType<WorkerClient['baseline']> {
-    return this.client.baseline(this.#file(testFile));
+  baselineReply(testFile: string, project?: string): ReturnType<WorkerClient['baseline']> {
+    return this.client.baseline(this.#file(testFile, project));
   }
 
   evidence(
     testFile: string,
     mutant: number | null,
     limits: Partial<EvidenceCommand> = {},
+    project?: string,
   ): Promise<EvidenceReply> {
     return this.client.evidence({
-      file: this.#file(testFile),
+      file: this.#file(testFile, project),
       mutant,
       selection: { kind: 'whole' },
       knownFailing: [],
@@ -209,9 +233,10 @@ export class LaneClient {
     testFile: string,
     mutants: readonly (Partial<BatchMutant> & { readonly mutant: number })[],
     wallClockLimitMs = 30_000,
+    project?: string,
   ): Promise<EvidenceBatchReply> {
     return this.client.evidenceBatch({
-      file: this.#file(testFile),
+      file: this.#file(testFile, project),
       mutants: mutants.map((entry) => ({
         selection: { kind: 'whole' },
         knownFailing: [],
@@ -219,6 +244,23 @@ export class LaneClient {
         ...entry,
       })),
       wallClockLimitMs,
+    });
+  }
+
+  visit(
+    testFile: string,
+    trials: readonly (Partial<VisitTrial> & { readonly mutant: number })[],
+    project?: string,
+  ): Promise<VisitReply> {
+    return this.client.visit({
+      file: this.#file(testFile, project),
+      knownFailing: [],
+      trials: trials.map((entry) => ({
+        selection: { kind: 'whole' },
+        stepBudget: { outsideTests: noLimit, tests: {} },
+        wallClockLimitMs: 30_000,
+        ...entry,
+      })),
     });
   }
 }

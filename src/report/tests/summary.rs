@@ -22,6 +22,7 @@ fn empty_results() -> RunResults {
             mutants: vec![],
             modules_using_switch_name: vec![],
         },
+        test_file_labels: vec![],
         baseline: RoutedBaseline::new(Baseline::default(), StockFiles::default()),
         coverage: BTreeMap::new(),
         statuses: BTreeMap::new(),

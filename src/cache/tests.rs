@@ -141,6 +141,7 @@ impl Files {
                 .iter()
                 .map(|(test_file, modules)| (self.path(test_file), loaded(modules)))
                 .collect(),
+            by_spec: BTreeMap::new(),
         }
     }
 }
@@ -808,4 +809,177 @@ fn saving_refuses_a_file_whose_observed_input_changed_during_the_run() {
     let saved = cache.save(|_| &baseline, &RunOutcomes::default(), &RunOutcomes::default());
     assert!(saved.written.is_ok());
     assert_eq!(saved.refusals.get(&file), Some(&Refusal::ChangedDuringRun));
+}
+
+#[test]
+fn multi_project_specs_have_distinct_keys_store_buckets_and_refusals() {
+    use crate::cache::record::{FileRecord, RecordedBaseline};
+    use crate::cache::store::RecordStore;
+    use crate::modules::manifest::SpecIdentity;
+    use crate::workers::settings::{StockSpecEntry, StockSpecLoad};
+
+    let project = Files::new(&[
+        (SPEC, "import './mutated';"),
+        (SETUP, "const a = './mutated'; import(a);"),
+    ]);
+    let root = ProjectRoot::open(project.directory.path()).unwrap();
+    let spec_path = project.path(SPEC);
+    let setup_path = project.path(SETUP);
+    let spec_dom = SpecIdentity {
+        project: "dom".into(),
+        pool: "forks".into(),
+        environment: "jsdom".into(),
+        config_digest: "1111".into(),
+    };
+    let spec_node = SpecIdentity {
+        project: "node".into(),
+        pool: "forks".into(),
+        environment: "node".into(),
+        config_digest: "2222".into(),
+    };
+    let make_entry = |spec: &SpecIdentity| StockSpecEntry {
+        path: spec_path.clone(),
+        project: spec.project.clone(),
+        pool: spec.pool.clone(),
+        environment: spec.environment.clone(),
+        config_digest: spec.config_digest.clone(),
+    };
+    let sources = find_source_files(&root, &[Glob::new("src/**").unwrap()], None)
+        .unwrap()
+        .with_specs(vec![make_entry(&spec_dom), make_entry(&spec_node)])
+        .unwrap();
+    let build = build_project(&root, &sources, &project.build.path().join("build")).unwrap();
+    assert_eq!(build.manifest.test_files.len(), 2);
+
+    let loaded_modules = LoadedModules::Modules {
+        modules: vec![
+            ModuleId::from_path(&spec_path).unwrap(),
+            ModuleId::from_path(&project.path("src/mutated.ts")).unwrap(),
+        ],
+    };
+    let make_load = |spec: &SpecIdentity, setup_files: Vec<PathBuf>, has_global_setup: bool| {
+        StockSpecLoad {
+            path: spec_path.clone(),
+            project: spec.project.clone(),
+            pool: spec.pool.clone(),
+            environment: spec.environment.clone(),
+            config_digest: spec.config_digest.clone(),
+            imports: loaded_modules.clone(),
+            setup_files,
+            has_global_setup,
+        }
+    };
+    let loads = StockLoads {
+        setup_files: vec![setup_path.clone()],
+        has_global_setup: true,
+        by_test_file: BTreeMap::new(),
+        by_spec: BTreeMap::from([
+            (
+                (spec_path.clone(), spec_dom.clone()),
+                make_load(&spec_dom, vec![], false),
+            ),
+            (
+                (spec_path.clone(), spec_node.clone()),
+                make_load(&spec_node, vec![setup_path.clone()], true),
+            ),
+        ]),
+    };
+    let settings = project.build.path().join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let store_dir = project.build.path().join("store");
+    let keys = KeyInputs::new(
+        &root,
+        &settings,
+        &build,
+        &store_dir,
+        vec![],
+        BTreeSet::from([TestFileId(0), TestFileId(1)]),
+        Some(loads),
+    )
+    .read();
+    assert!(keys[&TestFileId(0)].is_ok());
+    assert_eq!(keys[&TestFileId(1)], Err(Refusal::GlobalSetup));
+
+    let loads_without_global = StockLoads {
+        setup_files: vec![setup_path.clone()],
+        has_global_setup: false,
+        by_test_file: BTreeMap::new(),
+        by_spec: BTreeMap::from([
+            (
+                (spec_path.clone(), spec_dom.clone()),
+                make_load(&spec_dom, vec![], false),
+            ),
+            (
+                (spec_path.clone(), spec_node.clone()),
+                make_load(&spec_node, vec![setup_path], false),
+            ),
+        ]),
+    };
+    let keys = KeyInputs::new(
+        &root,
+        &settings,
+        &build,
+        &store_dir,
+        vec![],
+        BTreeSet::from([TestFileId(0), TestFileId(1)]),
+        Some(loads_without_global),
+    )
+    .read();
+    assert!(keys[&TestFileId(0)].is_ok());
+    assert!(keys[&TestFileId(1)].is_err());
+
+    let same_loads = StockLoads {
+        setup_files: vec![],
+        has_global_setup: false,
+        by_test_file: BTreeMap::new(),
+        by_spec: BTreeMap::from([
+            (
+                (spec_path.clone(), spec_dom.clone()),
+                make_load(&spec_dom, vec![], false),
+            ),
+            (
+                (spec_path.clone(), spec_node.clone()),
+                make_load(&spec_node, vec![], false),
+            ),
+        ]),
+    };
+    let keys = KeyInputs::new(
+        &root,
+        &settings,
+        &build,
+        &store_dir,
+        vec![],
+        BTreeSet::from([TestFileId(0), TestFileId(1)]),
+        Some(same_loads),
+    )
+    .read();
+    let k0 = keys[&TestFileId(0)].clone().unwrap();
+    let k1 = keys[&TestFileId(1)].clone().unwrap();
+    assert_ne!(k0, k1);
+
+    let store = RecordStore::new(&store_dir);
+    let numbers = crate::cache::closure_numbers::ClosureNumbers::new(
+        &build.closures[&build.manifest.test_files[0].module],
+        &BTreeMap::new(),
+    );
+    let record = FileRecord::new(
+        RecordedBaseline::Unsupported("a".into()),
+        crate::cache::outcomes::FileOutcomes::default(),
+        &numbers,
+    )
+    .unwrap();
+    let d0 = Digest::of(b"0");
+    store
+        .write(&build.manifest.test_files[0], k0, d0, &record)
+        .unwrap();
+    assert!(
+        store
+            .find(&build.manifest.test_files[0], k0, |_| Some(d0))
+            .is_some()
+    );
+    assert!(
+        store
+            .find(&build.manifest.test_files[1], k0, |_| Some(d0))
+            .is_none()
+    );
 }

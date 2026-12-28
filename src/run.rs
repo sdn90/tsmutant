@@ -126,6 +126,18 @@ impl FinishedRun {
 }
 
 fn modules_loaded_by_vitest(loads: &StockLoads) -> Vec<PathBuf> {
+    if !loads.by_spec.is_empty() {
+        return loads
+            .by_spec
+            .values()
+            .filter_map(|spec| match &spec.imports {
+                LoadedModules::Modules { modules } => Some(modules),
+                LoadedModules::Unknown => None,
+            })
+            .flatten()
+            .map(|module| module.path().to_owned())
+            .collect();
+    }
     loads
         .by_test_file
         .values()
@@ -157,6 +169,7 @@ pub fn run_project(
     })?;
     let ResolvedSuite {
         test_files,
+        specs,
         fast_setup_files,
         coverage,
         aliases,
@@ -167,7 +180,12 @@ pub fn run_project(
     let (sources, build) = timed(&mut times.build, || {
         let sources = match request.mutate {
             MutateTarget::Globs(globs) => {
-                find_source_files(project, globs, None)?.with_test_files(test_files)?
+                let found = find_source_files(project, globs, None)?;
+                if specs.is_empty() {
+                    found.with_test_files(test_files)?
+                } else {
+                    found.with_specs(specs)?
+                }
             }
             MutateTarget::Auto => {
                 let changed: Vec<PathBuf> = changes
@@ -180,7 +198,7 @@ pub fn run_project(
                     }
                     RoutePlan::AllInFast | RoutePlan::ByFile { .. } => (&fast_setup_files, vec![]),
                 };
-                find_auto_source_files(
+                let found = find_auto_source_files(
                     project,
                     AutoSourceInputs {
                         test_files: &test_files,
@@ -191,7 +209,12 @@ pub fn run_project(
                         changed_files: &changed,
                         aliases: &aliases,
                     },
-                )?
+                )?;
+                if specs.is_empty() {
+                    found
+                } else {
+                    found.with_specs(specs)?
+                }
             }
         }
         .with_setup_files(fast_setup_files)?;

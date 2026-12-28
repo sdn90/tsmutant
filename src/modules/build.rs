@@ -83,13 +83,25 @@ pub fn build_project_with_options(
                 mutants: numbered.ranges.get(id).copied(),
             })
             .collect(),
-        test_files: (0..)
-            .zip(&files.tests)
-            .map(|(id, module)| TestFileRecord {
-                id,
-                module: module.clone(),
-            })
-            .collect(),
+        test_files: if files.specs.is_empty() {
+            (0..)
+                .zip(&files.tests)
+                .map(|(id, module)| TestFileRecord {
+                    id,
+                    module: module.clone(),
+                    spec: None,
+                })
+                .collect()
+        } else {
+            (0..)
+                .zip(&files.specs)
+                .map(|(id, (module, spec))| TestFileRecord {
+                    id,
+                    module: module.clone(),
+                    spec: Some(spec.clone()),
+                })
+                .collect()
+        },
         setup_files: files.setup_files.iter().cloned().collect(),
         mutants: numbered.records,
         modules_using_switch_name: numbered.modules_using_switch_name,

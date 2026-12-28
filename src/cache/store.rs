@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 
 use crate::cache::digest::{Digest, FieldHasher};
 use crate::cache::record::FileRecord;
-use crate::modules::manifest::ModuleId;
+use crate::modules::manifest::TestFileRecord;
 
 const FORMAT: &str = "tsmutant results 2";
 const RECORDS_OF_EACH_TEST_FILE: usize = 8;
@@ -22,7 +22,7 @@ impl<'r> RecordStore<'r> {
 
     pub fn find(
         &self,
-        test_file: &ModuleId,
+        test_file: &TestFileRecord,
         base_key: Digest,
         observed_digest: impl Fn(&FileRecord) -> Option<Digest>,
     ) -> Option<FileRecord> {
@@ -43,7 +43,7 @@ impl<'r> RecordStore<'r> {
 
     pub fn write(
         &self,
-        test_file: &ModuleId,
+        test_file: &TestFileRecord,
         base_key: Digest,
         observed_digest: Digest,
         record: &FileRecord,
@@ -60,9 +60,19 @@ impl<'r> RecordStore<'r> {
         remove_oldest_records(&directory)
     }
 
-    fn directory_of(&self, test_file: &ModuleId) -> PathBuf {
-        let path = test_file.path().as_os_str().as_encoded_bytes();
-        self.0.join(Digest::of(path).to_string())
+    fn directory_of(&self, test_file: &TestFileRecord) -> PathBuf {
+        let path = test_file.module.path().as_os_str().as_encoded_bytes();
+        let digest = match &test_file.spec {
+            None => Digest::of(path),
+            Some(spec) => FieldHasher::default()
+                .add(path)
+                .add(&spec.project)
+                .add(&spec.pool)
+                .add(&spec.environment)
+                .add(&spec.config_digest)
+                .finish(),
+        };
+        self.0.join(digest.to_string())
     }
 }
 

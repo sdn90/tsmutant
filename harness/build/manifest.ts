@@ -17,10 +17,23 @@ export interface ModuleEntry {
   readonly dependencies: readonly Dependency[];
 }
 
+export interface SpecIdentity {
+  readonly project: string;
+  readonly pool: string;
+  readonly environment: string;
+  readonly configDigest: string;
+}
+
+export interface TestFileEntry {
+  readonly module: ModuleEntry;
+  readonly spec?: SpecIdentity | undefined;
+}
+
 export interface Manifest {
   readonly root: string;
   readonly modules: ReadonlyMap<string, ModuleEntry>;
   readonly testFiles: ReadonlyMap<number, ModuleEntry>;
+  readonly testFileSpecs: ReadonlyMap<number, TestFileEntry>;
   readonly highestMutant: number;
 }
 
@@ -80,16 +93,29 @@ export function parseManifest(source: string, directory: string): Manifest {
     }
   }
 
-  const testFiles = new Map(
-    list(object)(manifest['testFiles'], 'testFiles').map((file, index) => {
-      const path = `testFiles[${index}]`;
-      return [
-        count(file['id'], `${path}.id`),
-        knownModule(text(file['module'], `${path}.module`), path),
-      ];
-    }),
-  );
-  return { root: text(manifest['root'], 'root'), modules, testFiles, highestMutant };
+  const testFiles = new Map<number, ModuleEntry>();
+  const testFileSpecs = new Map<number, TestFileEntry>();
+  list(object)(manifest['testFiles'], 'testFiles').forEach((file, index) => {
+    const path = `testFiles[${index}]`;
+    const id = count(file['id'], `${path}.id`);
+    const module = knownModule(text(file['module'], `${path}.module`), path);
+    const rawSpec = file['spec'];
+    const spec: SpecIdentity | undefined =
+      rawSpec === undefined
+        ? undefined
+        : (() => {
+            const specObj = object(rawSpec, `${path}.spec`);
+            return {
+              project: text(specObj['project'], `${path}.spec.project`),
+              pool: text(specObj['pool'], `${path}.spec.pool`),
+              environment: text(specObj['environment'], `${path}.spec.environment`),
+              configDigest: text(specObj['configDigest'], `${path}.spec.configDigest`),
+            };
+          })();
+    testFiles.set(id, module);
+    testFileSpecs.set(id, { module, ...(spec !== undefined && { spec }) });
+  });
+  return { root: text(manifest['root'], 'root'), modules, testFiles, testFileSpecs, highestMutant };
 }
 
 export const readManifest = (directory: string): Manifest =>

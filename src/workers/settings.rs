@@ -6,10 +6,68 @@ use std::process::Command;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::modules::manifest::ModuleId;
+use crate::modules::manifest::{ModuleId, SpecIdentity, TestFileRecord};
 use crate::modules::resolve::ModuleAlias;
+use crate::modules::spelling::spelled_as_on_disk;
 use crate::workers::error::WorkerError;
 use crate::workers::files::HarnessFiles;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockSpecEntry {
+    pub path: PathBuf,
+    pub project: String,
+    pub pool: String,
+    pub environment: String,
+    pub config_digest: String,
+}
+
+impl StockSpecEntry {
+    pub fn spec_identity(&self) -> SpecIdentity {
+        SpecIdentity {
+            project: self.project.clone(),
+            pool: self.pool.clone(),
+            environment: self.environment.clone(),
+            config_digest: self.config_digest.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockSpecLoad {
+    pub path: PathBuf,
+    pub project: String,
+    pub pool: String,
+    pub environment: String,
+    pub config_digest: String,
+    pub imports: LoadedModules,
+    #[serde(default)]
+    pub setup_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub has_global_setup: bool,
+}
+
+impl StockSpecLoad {
+    pub fn spec_identity(&self) -> SpecIdentity {
+        SpecIdentity {
+            project: self.project.clone(),
+            pool: self.pool.clone(),
+            environment: self.environment.clone(),
+            config_digest: self.config_digest.clone(),
+        }
+    }
+
+    pub fn entry(&self) -> StockSpecEntry {
+        StockSpecEntry {
+            path: self.path.clone(),
+            project: self.project.clone(),
+            pool: self.pool.clone(),
+            environment: self.environment.clone(),
+            config_digest: self.config_digest.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +75,8 @@ pub struct SuiteFiles {
     pub test_files: Vec<PathBuf>,
     #[serde(default)]
     pub setup_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub specs: Vec<StockSpecEntry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +113,7 @@ pub enum LoadedModules {
 #[derive(Debug)]
 pub struct StockSettings {
     pub test_files: Vec<PathBuf>,
+    pub specs: Vec<StockSpecEntry>,
     pub loads: StockLoads,
     pub coverage: CoverageGlobs,
 }
@@ -62,6 +123,15 @@ pub struct StockLoads {
     pub setup_files: Vec<PathBuf>,
     pub has_global_setup: bool,
     pub by_test_file: BTreeMap<PathBuf, LoadedModules>,
+    pub by_spec: BTreeMap<(PathBuf, SpecIdentity), StockSpecLoad>,
+}
+
+impl StockLoads {
+    pub fn of_record(&self, record: &TestFileRecord) -> Option<&StockSpecLoad> {
+        let spec = record.spec.as_ref()?;
+        self.by_spec
+            .get(&(record.module.path().to_path_buf(), spec.clone()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +139,8 @@ pub struct StockLoads {
 struct StockSettingsFile {
     test_files: Vec<PathBuf>,
     imports: Vec<LoadedModules>,
+    #[serde(default)]
+    specs: Vec<StockSpecLoad>,
     setup_files: Vec<PathBuf>,
     has_global_setup: bool,
     #[serde(default)]
@@ -96,18 +168,29 @@ pub fn resolve_stock_settings(
     let StockSettingsFile {
         test_files,
         imports,
+        specs,
         setup_files,
         has_global_setup,
         coverage_include,
         coverage_exclude,
     } = read(output)?;
+    let spec_entries = specs.iter().map(StockSpecLoad::entry).collect();
+    let by_spec = specs
+        .into_iter()
+        .map(|spec| {
+            let key = (spelled_as_on_disk(&spec.path), spec.spec_identity());
+            (key, spec)
+        })
+        .collect();
     Ok(StockSettings {
         loads: StockLoads {
             setup_files,
             has_global_setup,
             by_test_file: test_files.iter().cloned().zip(imports).collect(),
+            by_spec,
         },
         test_files,
+        specs: spec_entries,
         coverage: CoverageGlobs {
             include: coverage_include,
             exclude: coverage_exclude,

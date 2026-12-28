@@ -551,7 +551,7 @@ describe('the stock worker', { skip: skipWithoutBinary, concurrency: true }, () 
     }
   });
 
-  test('test.projects: one file runs in each of its projects, in the order of their names', async (context) => {
+  test('test.projects: one file runs as separate specs per project with visit snapshots', async (context) => {
     const project = new StockProject(context, {
       'vitest.config.ts': `
         const inProject = (name, unit, setupFiles) => ({
@@ -575,20 +575,44 @@ describe('the stock worker', { skip: skipWithoutBinary, concurrency: true }, () 
         it('weighs', () => { expect(weight(3)).toBe(__UNIT__ === 'kg' ? 6 : 3); });`,
     });
     const lane = await project.startLane(context);
-    const { tests, outsideTests } = await lane.measure('tests/weight.test.ts');
-    deepEqual(tests.map(({ id }) => id), ['weighs', 'weighs #2']);
+    const large = await lane.measure('tests/weight.test.ts', 'large');
+    const small = await lane.measure('tests/weight.test.ts', 'small');
+    deepEqual(large.tests.map(({ id }) => id), ['weighs']);
+    deepEqual(small.tests.map(({ id }) => id), ['weighs']);
     const doubled = lane.mutant('src/weight.ts', 'count / 2');
-    ok(measured(tests, 'weighs').reached.includes(doubled));
-    ok(!measured(tests, 'weighs #2').reached.includes(doubled));
-    ok(outsideTests.reached.includes(lane.mutant('src/large.ts', 'false')));
-    const outcomeOf = async (id: string, mutant: number): Promise<EvidenceOutcome> => {
-      const selection = { kind: 'tests', tests: [id] } as const;
-      return (await lane.evidence('tests/weight.test.ts', mutant, { selection })).outcome;
-    };
-    failedAt(await outcomeOf('weighs', doubled), 'weighs', /expected 1.5 to be 6/);
-    deepEqual(await outcomeOf('weighs #2', doubled), { kind: 'passed' });
+    const largeFlag = lane.mutant('src/large.ts', 'false');
     const nothing = lane.mutant('src/weight.ts', 'undefined');
-    failedAt(await outcomeOf('weighs #2', nothing), 'weighs #2', /expected undefined to be 3/);
+    ok(measured(large.tests, 'weighs').reached.includes(doubled));
+    ok(!measured(small.tests, 'weighs').reached.includes(doubled));
+    ok(large.outsideTests.reached.includes(largeFlag));
+    ok(!small.outsideTests.reached.includes(largeFlag));
+    failedAt(
+      (await lane.evidence('tests/weight.test.ts', doubled, {}, 'large')).outcome,
+      'weighs',
+      /expected 1.5 to be 6/,
+    );
+    deepEqual((await lane.evidence('tests/weight.test.ts', doubled, {}, 'small')).outcome, {
+      kind: 'passed',
+    });
+    failedAt(
+      (await lane.evidence('tests/weight.test.ts', nothing, {}, 'small')).outcome,
+      'weighs',
+      /expected undefined to be 3/,
+    );
+    const largeVisit = await lane.visit(
+      'tests/weight.test.ts',
+      [{ mutant: doubled }, { mutant: largeFlag }],
+      'large',
+    );
+    equal(largeVisit.trials[0]!.outcome.kind, 'failed');
+    equal(largeVisit.trials[1]!.outcome.kind, 'passed');
+    const smallVisit = await lane.visit(
+      'tests/weight.test.ts',
+      [{ mutant: doubled }, { mutant: nothing }],
+      'small',
+    );
+    equal(smallVisit.trials[0]!.outcome.kind, 'passed');
+    equal(smallVisit.trials[1]!.outcome.kind, 'failed');
   });
 
   test('a globalSetup file that reaches mutants is not supported', async (context) => {

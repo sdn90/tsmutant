@@ -68,10 +68,21 @@ pub struct MutantRange {
     pub count: NonZeroU32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecIdentity {
+    pub project: String,
+    pub pool: String,
+    pub environment: String,
+    pub config_digest: String,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestFileRecord {
     pub id: u32,
     pub module: ModuleId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<SpecIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

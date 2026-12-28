@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use crate::baseline::file::Baseline;
 use crate::baseline::routes::{RoutedBaseline, StockFiles};
-use crate::modules::manifest::{Manifest, ModuleId, MutantRecord, TestFileRecord};
+use crate::modules::manifest::{Manifest, ModuleId, MutantRecord, SpecIdentity, TestFileRecord};
 use crate::mutants::id::MutantId;
 use crate::report::compact::Compact;
 use crate::report::document::ReportedStatus;
@@ -105,12 +105,14 @@ fn results() -> RunResults {
                 .map(|(id, path)| TestFileRecord {
                     id,
                     module: module(path),
+                    spec: None,
                 })
                 .collect(),
             setup_files: vec![],
             mutants,
             modules_using_switch_name: vec![],
         },
+        test_file_labels: vec!["tests/a.test.ts".into(), "tests/b.test.ts".into()],
         baseline: RoutedBaseline::new(baseline, StockFiles::default()),
         coverage,
         statuses,
@@ -276,4 +278,56 @@ fn long_code_is_cut_between_characters_except_in_json() {
     }
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["survivors"][0]["original"], *long);
+}
+
+#[test]
+fn multi_project_test_file_labels_disambiguate_shared_paths_only() {
+    use crate::report::results::build_test_file_labels;
+
+    let spec = |project: &str, pool: &str, environment: &str| {
+        Some(SpecIdentity {
+            project: project.into(),
+            pool: pool.into(),
+            environment: environment.into(),
+            config_digest: "abc".into(),
+        })
+    };
+    let records = vec![
+        TestFileRecord {
+            id: 0,
+            module: module("/project/tests/solo.test.ts"),
+            spec: spec("only", "forks", "node"),
+        },
+        TestFileRecord {
+            id: 1,
+            module: module("/project/tests/weight.test.ts"),
+            spec: spec("large", "forks", "node"),
+        },
+        TestFileRecord {
+            id: 2,
+            module: module("/project/tests/weight.test.ts"),
+            spec: spec("small", "forks", "node"),
+        },
+        TestFileRecord {
+            id: 3,
+            module: module("/project/tests/dup.test.ts"),
+            spec: spec("same", "forks", "node"),
+        },
+        TestFileRecord {
+            id: 4,
+            module: module("/project/tests/dup.test.ts"),
+            spec: spec("same", "forks", "jsdom"),
+        },
+    ];
+    let labels = build_test_file_labels(Path::new("/project"), &records);
+    assert_eq!(
+        labels,
+        vec![
+            "tests/solo.test.ts",
+            "tests/weight.test.ts [large]",
+            "tests/weight.test.ts [small]",
+            "tests/dup.test.ts [same:forks:node]",
+            "tests/dup.test.ts [same:forks:jsdom]",
+        ]
+    );
 }

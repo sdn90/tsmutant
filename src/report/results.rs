@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::baseline::routes::RoutedBaseline;
-use crate::modules::manifest::Manifest;
+use crate::modules::manifest::{Manifest, ModuleId, TestFileRecord};
 use crate::mutants::id::MutantId;
 use crate::schedule::mutants::FinishedMutants;
 use crate::schedule::work::{ClosedMutant, SuspectFailures, Usability};
@@ -29,6 +29,7 @@ pub struct MutantScope {
 pub struct RunResults {
     pub scope: MutantScope,
     pub manifest: Manifest,
+    pub test_file_labels: Vec<String>,
     pub baseline: RoutedBaseline,
     pub coverage: BTreeMap<MutantId, Coverage>,
     pub statuses: BTreeMap<MutantId, Status>,
@@ -61,9 +62,11 @@ impl RunResults {
                 (mutant, status(&store, mutant, &coverage, incomplete, false))
             })
             .collect();
+        let test_file_labels = build_test_file_labels(&manifest.root, &manifest.test_files);
         Self {
             scope,
             manifest,
+            test_file_labels,
             baseline,
             coverage,
             statuses,
@@ -84,16 +87,52 @@ impl RunResults {
     }
 
     pub fn test_file_path(&self, file: TestFileId) -> &str {
-        let index = file.0 as usize;
-        self.path_in_project(self.manifest.test_files[index].module.path())
+        &self.test_file_labels[file.0 as usize]
     }
 
     pub fn path_in_project<'p>(&self, path: &'p Path) -> &'p str {
-        path.strip_prefix(&self.manifest.root)
-            .unwrap_or(path)
-            .to_str()
-            .expect("a module path is UTF-8")
+        path_in_project(&self.manifest.root, path)
     }
+}
+
+pub fn build_test_file_labels(root: &Path, test_files: &[TestFileRecord]) -> Vec<String> {
+    let mut module_counts: BTreeMap<&ModuleId, usize> = BTreeMap::new();
+    let mut pair_counts: BTreeMap<(&ModuleId, &str), usize> = BTreeMap::new();
+    for record in test_files {
+        *module_counts.entry(&record.module).or_default() += 1;
+        if let Some(spec) = &record.spec {
+            *pair_counts
+                .entry((&record.module, spec.project.as_str()))
+                .or_default() += 1;
+        }
+    }
+    test_files
+        .iter()
+        .map(|record| {
+            let rel = path_in_project(root, record.module.path());
+            if module_counts[&record.module] == 1 {
+                return rel.to_owned();
+            }
+            if let Some(spec) = &record.spec {
+                if !spec.project.is_empty()
+                    && pair_counts[&(&record.module, spec.project.as_str())] == 1
+                {
+                    format!("{rel} [{}]", spec.project)
+                } else {
+                    format!("{rel} [{}:{}:{}]", spec.project, spec.pool, spec.environment)
+                }
+            } else {
+                format!("{rel} #{}", record.id)
+            }
+        })
+        .collect()
+}
+
+fn path_in_project<'p>(root: &Path, path: &'p Path) -> &'p str {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_str()
+        .expect("a module path is UTF-8")
 }
 
 fn unusable(selections: &BTreeMap<CoveringSelection, Usability>) -> Vec<&CoveringSelection> {

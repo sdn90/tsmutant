@@ -13,7 +13,7 @@ const { values } = parseArgs({
     'instrumented-source': { type: 'string' },
   },
 });
-const { root, testFiles } = readManifest(required(values.build, 'build'));
+const { root, testFileSpecs } = readManifest(required(values.build, 'build'));
 const instrumentedSource = required(values['instrumented-source'], 'instrumented-source');
 const cacheDirectory = mkdtempSync(join(dirname(instrumentedSource), 'lane-'));
 
@@ -32,7 +32,12 @@ process.on('unhandledRejection', (error) => {
 });
 const lane = new StockLane({
   root,
-  testFiles: new Map([...testFiles].map(([id, { id: path }]) => [id, path])),
+  testFiles: new Map(
+    [...testFileSpecs].map(([id, { module, spec }]) => [
+      id,
+      { path: module.id, project: spec?.project },
+    ]),
+  ),
   instrumentedSource,
   cacheDirectory,
 });

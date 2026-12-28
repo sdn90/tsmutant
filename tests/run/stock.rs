@@ -405,3 +405,140 @@ fn the_test_processes_end_when_tsmutant_ends() {
         sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn multi_project_runs_each_spec_independently_with_visit_and_cache() {
+    let Some(project) = project_of(&[
+        PACKAGE,
+        LOCKFILE,
+        (
+            "src/weight.ts",
+            "declare const __UNIT__: string;
+             export const weight = (count: number) => (__UNIT__ === 'kg' ? count * 2 : count);",
+        ),
+        (
+            "src/large.ts",
+            "export const isLarge = (flag: boolean) => flag;",
+        ),
+        (
+            "src/setup.ts",
+            "import { isLarge } from './large';
+             if (!isLarge(true)) throw new Error('not large');",
+        ),
+        (
+            "src/weight.spec.ts",
+            "import { expect, it } from 'vitest';
+             import { weight } from './weight';
+             declare const __UNIT__: string;
+             it('weighs', () => { expect(weight(3)).toBe(__UNIT__ === 'kg' ? 6 : 3); });",
+        ),
+        (
+            "vitest.config.ts",
+            "const inProject = (name: string, unit: string, setupFiles: string[]) => ({
+               define: { __UNIT__: JSON.stringify(unit) },
+               test: { name, setupFiles, include: ['src/*.spec.ts'] },
+             });
+             export default { test: { projects: [
+               inProject('small', 'g', []),
+               inProject('large', 'kg', ['./src/setup.ts']),
+             ] } };",
+        ),
+    ]) else {
+        return;
+    };
+    fs::create_dir(project.path("reports")).unwrap();
+    let options = [STOCK.as_slice(), &["--mutate", "src/{weight,large}.ts"]].concat();
+    let first = project.run(&options);
+    assert_eq!(
+        first
+            .report
+            .mutant("src/weight.ts", "ArithmeticOperator", "count / 2")
+            .status,
+        "Killed"
+    );
+    assert_eq!(
+        first
+            .report
+            .mutant("src/weight.ts", "ArrowFunction", "undefined")
+            .status,
+        "Killed"
+    );
+    assert_eq!(
+        first
+            .report
+            .mutant("src/large.ts", "ArrowFunction", "undefined")
+            .status,
+        "Killed"
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path("reports/mutation.json")).unwrap())
+            .unwrap();
+    let keys: Vec<&str> = report_json["testFiles"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["src/weight.spec.ts [large]", "src/weight.spec.ts [small]"]
+    );
+    let second = project.run(&options);
+    assert!(
+        second.output.contains("from the cache: the baseline of 2 of 2 test files"),
+        "{}",
+        second.output
+    );
+    assert!(
+        second.output.contains("0 test files measured"),
+        "{}",
+        second.output
+    );
+    assert_eq!(statuses(&second.report), statuses(&first.report));
+}
+
+#[test]
+fn multi_project_global_setup_in_one_project_does_not_refuse_cache_of_other() {
+    let Some(project) = project_of(&[
+        PACKAGE,
+        LOCKFILE,
+        ("src/val.ts", "export const val = (x: number) => x + 1;"),
+        (
+            "src/val.spec.ts",
+            "import { expect, it } from 'vitest';
+             import { val } from './val';
+             it('adds one', () => { expect(val(1)).toBe(2); });",
+        ),
+        ("src/global.ts", "export default () => {};"),
+        (
+            "vitest.config.ts",
+            "export default { test: { projects: [
+               { test: { name: 'plain', include: ['src/*.spec.ts'] } },
+               { test: { name: 'with-global', include: ['src/*.spec.ts'], globalSetup: ['./src/global.ts'] } },
+             ] } };",
+        ),
+    ]) else {
+        return;
+    };
+    fs::create_dir(project.path("reports")).unwrap();
+    let options = [STOCK.as_slice(), &["--mutate", "src/val.ts"]].concat();
+    project.run(&options);
+    let second = project.run(&options);
+    assert!(
+        second.output.contains("from the cache: the baseline of 1 of 2 test files"),
+        "{}",
+        second.output
+    );
+    assert!(
+        second.output.contains("1 test files measured"),
+        "{}",
+        second.output
+    );
+    assert!(
+        second
+            .output
+            .contains("1 test files are not in the cache: vitest runs a global setup file"),
+        "{}",
+        second.output
+    );
+}

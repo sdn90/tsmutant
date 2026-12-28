@@ -204,11 +204,15 @@ impl BuildArguments {
             let SuiteFiles {
                 test_files,
                 mut setup_files,
+                specs,
             } = read_suite_files(settings).map_err(RunError::from)?;
             setup_files.retain(|file| root.owns(file));
-            files = files
-                .with_test_files(test_files)?
-                .with_setup_files(setup_files)?;
+            files = if specs.is_empty() {
+                files.with_test_files(test_files)?
+            } else {
+                files.with_specs(specs)?
+            }
+            .with_setup_files(setup_files)?;
         }
         Ok(BuildRequest { root, files, out })
     }

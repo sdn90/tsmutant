@@ -18,7 +18,11 @@ pub fn mutants_in_loaded_modules(manifest: &Manifest, loads: &StockLoads) -> Mut
         .test_files
         .iter()
         .map(|file| {
-            let ranges = match loads.by_test_file.get(file.module.path()) {
+            let loaded = loads
+                .of_record(file)
+                .map(|spec| &spec.imports)
+                .or_else(|| loads.by_test_file.get(file.module.path()));
+            let ranges = match loaded {
                 Some(LoadedModules::Modules { modules }) => modules
                     .iter()
                     .filter_map(|module| ranges.get(module).copied())

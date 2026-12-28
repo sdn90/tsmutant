@@ -8,10 +8,11 @@ use oxc::span::SourceType;
 use crate::modules::error::BuildError;
 use crate::modules::format::ModuleFormat;
 use crate::modules::graph::load_graph_with_aliases;
-use crate::modules::manifest::ModuleId;
+use crate::modules::manifest::{ModuleId, SpecIdentity};
 use crate::modules::project::{DEPENDENCY_DIRECTORY, ProjectRoot};
 use crate::modules::resolve::ModuleAlias;
 use crate::modules::spelling::spelled_as_on_disk;
+use crate::workers::settings::StockSpecEntry;
 
 const DEFAULT_AUTO_MUTATE: &str = "src/**";
 const TEST_FILES: &str = "**/*.{test,spec}.{,c,m}[jt]s{,x}";
@@ -29,6 +30,7 @@ const TEST_HELPER_DIRECTORIES: [&str; 6] = [
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SourceFiles {
     pub tests: BTreeSet<ModuleId>,
+    pub specs: Vec<(ModuleId, SpecIdentity)>,
     pub setup_files: BTreeSet<ModuleId>,
     pub mutated: BTreeMap<ModuleId, SourceType>,
 }
@@ -55,6 +57,31 @@ impl SourceFiles {
         mutated.retain(|id, _| !tests.contains(id));
         Ok(Self {
             tests,
+            specs: vec![],
+            setup_files: self.setup_files,
+            mutated,
+        })
+    }
+
+    pub fn with_specs(self, listed: Vec<StockSpecEntry>) -> Result<Self, BuildError> {
+        let mut tests = BTreeSet::new();
+        let mut specs = BTreeSet::new();
+        for entry in listed {
+            let spec = entry.spec_identity();
+            let file = if self.has(&entry.path) {
+                entry.path
+            } else {
+                spelled_as_on_disk(&entry.path)
+            };
+            let id = ModuleId::from_path(&file).ok_or(BuildError::PathEncoding(file))?;
+            tests.insert(id.clone());
+            specs.insert((id, spec));
+        }
+        let mut mutated = self.mutated;
+        mutated.retain(|id, _| !tests.contains(id));
+        Ok(Self {
+            tests,
+            specs: specs.into_iter().collect(),
             setup_files: self.setup_files,
             mutated,
         })
