@@ -26,6 +26,8 @@ pub enum Refusal {
     ImportOutsideGraph,
     #[error("it performed external I/O during baseline/run: {0}")]
     ExternalEffect(String),
+    #[error("one of its inputs changed during the run")]
+    ChangedDuringRun,
     #[error("cannot read {}", .0.display())]
     Unreadable(PathBuf),
 }

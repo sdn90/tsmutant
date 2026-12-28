@@ -550,3 +550,81 @@ fn a_widened_reach_holds_the_mutants_of_both_runs_and_the_largest_counts() {
         assert_eq!(widened, expected);
     }
 }
+
+#[test]
+fn costly_subsets_collapse_to_whole_while_cheap_and_reaching_only_stay() {
+    use crate::baseline::coverage::collapse_costly_subsets;
+    let test_entry = |name: &str, wall_ms: f64, steps: u64| {
+        json!({
+            "id": name,
+            "outcome": "passed",
+            "wallMs": wall_ms,
+            "reached": [1],
+            "differing": [1],
+            "steps": steps,
+            "evaluations": 1,
+            "timers": 0,
+            "isTimeSensitive": false,
+        })
+    };
+    let file_with = |file: TestFileId, tests: &[serde_json::Value]| {
+        (file, repeatable(tests, &outside(&[], &[])))
+    };
+    let measured = BTreeMap::from([
+        file_with(
+            TestFileId(0),
+            &[test_entry("a", 15.0, 600), test_entry("b", 10.0, 500)],
+        ),
+        file_with(
+            TestFileId(1),
+            &[test_entry("a", 1.0, 800), test_entry("b", 1.0, 400)],
+        ),
+        file_with(
+            TestFileId(2),
+            &[test_entry("a", 5.0, 200), test_entry("b", 30.0, 1_000)],
+        ),
+        file_with(
+            TestFileId(3),
+            &[test_entry("a", 10.0, 500), test_entry("b", 5.0, 200)],
+        ),
+    ]);
+    let mut coverage = BTreeMap::from([
+        (
+            mutant(1),
+            Coverage::Needed(
+                NeededFiles::new(BTreeMap::from([
+                    (TestFileId(0), CoveringSet::Subset(vec!["a".into()])),
+                    (TestFileId(1), CoveringSet::Subset(vec!["a".into()])),
+                    (TestFileId(2), CoveringSet::Subset(vec!["a".into()])),
+                    (TestFileId(3), CoveringSet::Subset(vec!["a".into()])),
+                ]))
+                .unwrap(),
+            ),
+        ),
+        (
+            mutant(2),
+            Coverage::Needed(
+                NeededFiles::new(BTreeMap::from([(
+                    TestFileId(0),
+                    CoveringSet::ReachingOnly(vec!["a".into()]),
+                )]))
+                .unwrap(),
+            ),
+        ),
+    ]);
+    collapse_costly_subsets(&mut coverage, &measured);
+    let covering = |id: u32, file: u32| match &coverage[&mutant(id)] {
+        Coverage::Needed(needed) => needed
+            .iter()
+            .find(|(f, _)| *f == TestFileId(file))
+            .unwrap()
+            .1
+            .clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(covering(1, 0), CoveringSet::Whole);
+    assert_eq!(covering(1, 1), CoveringSet::Whole);
+    assert_eq!(covering(1, 2), CoveringSet::Subset(vec!["a".into()]));
+    assert_eq!(covering(1, 3), CoveringSet::Subset(vec!["a".into()]));
+    assert_eq!(covering(2, 0), CoveringSet::ReachingOnly(vec!["a".into()]));
+}

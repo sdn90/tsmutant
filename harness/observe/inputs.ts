@@ -20,7 +20,7 @@ interface Observations {
   externalEffect: string | null;
 }
 
-export type SharedPackages = 'none' | 'unused' | 'used';
+export type SharedPackages = 'none' | 'all' | ReadonlySet<string>;
 
 interface Observer {
   projectRoot: string;
@@ -29,11 +29,13 @@ interface Observer {
   sharedPackages: SharedPackages;
   paused: number;
   hasBuiltinHooks: boolean;
-  readonly ofPackages: Observations;
+  readonly ofPackages: Map<string, Observations>;
+  readonly ofUnknownPackages: Observations;
   readonly runTempDirs: Set<string>;
   readonly hookedModules: Set<string>;
   readonly wrappers: WeakMap<object, object>;
   readonly rawEnvironments: WeakMap<object, NodeJS.ProcessEnv>;
+  readonly exists: typeof fs.existsSync;
   readonly realpath: (path: string) => string;
   readonly readdir: typeof fs.readdirSync;
   readonly tmpdir: () => string;
@@ -68,11 +70,13 @@ function observer(): Observer {
     sharedPackages: 'none',
     paused: 0,
     hasBuiltinHooks: false,
-    ofPackages: nothing(),
+    ofPackages: new Map(),
+    ofUnknownPackages: nothing(),
     runTempDirs: new Set(),
     hookedModules: new Set(),
     wrappers: new WeakMap(),
     rawEnvironments: new WeakMap(),
+    exists: fs.existsSync,
     realpath: fs.realpathSync.native,
     readdir: fs.readdirSync,
     tmpdir: os.tmpdir,
@@ -110,10 +114,19 @@ export function startObservingInputs(sharedPackages: SharedPackages = 'none'): v
 }
 
 export function takeObservedInputs(): ObservedInputs {
-  const { run = nothing(), sharedPackages, ofPackages } = observer();
+  const { run = nothing(), sharedPackages, ofPackages, ofUnknownPackages } = observer();
   const taken = nothing();
   add(taken, run);
-  if (sharedPackages === 'used') add(taken, ofPackages);
+  if (sharedPackages === 'all') {
+    add(taken, ofUnknownPackages);
+    for (const observations of ofPackages.values()) add(taken, observations);
+  } else if (sharedPackages !== 'none') {
+    add(taken, ofUnknownPackages);
+    for (const name of sharedPackages) {
+      const observations = ofPackages.get(name);
+      if (observations !== undefined) add(taken, observations);
+    }
+  }
   return reported(taken);
 }
 
@@ -137,30 +150,82 @@ function currentRun(): Observations | undefined {
   return paused === 0 ? run : undefined;
 }
 
-type Caller = 'node' | 'host' | 'package' | 'project';
-
-const isOfTests = (caller: Caller): boolean => caller === 'package' || caller === 'project';
+interface CallStack {
+  readonly hasProject: boolean;
+  readonly hasPackage: boolean;
+  readonly hasHost: boolean;
+  readonly packages: readonly string[];
+  readonly firstOfTests: 'package' | 'project' | undefined;
+}
 
 const isBelow = (directory: string, path: string): boolean =>
   path === directory || path.startsWith(directory.endsWith('/') ? directory : `${directory}/`);
 
-function callers(): readonly Caller[] {
-  return getCallSites(200).map(({ scriptName }): Caller => {
+function packageNameFromPath(path: string): string | undefined {
+  const marker = '/node_modules/';
+  const at = path.lastIndexOf(marker);
+  if (at === -1) return undefined;
+  const rest = path.slice(at + marker.length);
+  const parts = rest.split('/');
+  if (rest.startsWith('@')) {
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : undefined;
+  }
+  return parts[0] || undefined;
+}
+
+function packageObservations(name: string): Observations {
+  const { ofPackages } = observer();
+  let known = ofPackages.get(name);
+  if (known === undefined) {
+    known = nothing();
+    ofPackages.set(name, known);
+  }
+  return known;
+}
+
+function callers(): CallStack {
+  let hasProject = false;
+  let hasPackage = false;
+  let hasHost = false;
+  let firstOfTests: 'package' | 'project' | undefined;
+  const packages = new Set<string>();
+  for (const { scriptName } of getCallSites(200)) {
     const path = scriptName.startsWith('file:') ? fileURLToPath(scriptName) : scriptName;
-    if (path.startsWith('node:')) return 'node';
-    if (hostPackage.test(path)) return 'host';
-    if (isBelow(harnessDirectory, path)) {
-      return installedDirectory.test(relative(harnessDirectory, path)) ? 'package' : 'host';
+    if (path.startsWith('node:')) continue;
+    if (hostPackage.test(path)) {
+      hasHost = true;
+      continue;
     }
-    return installedDirectory.test(path) ? 'package' : 'project';
-  });
+    if (isBelow(harnessDirectory, path)) {
+      if (installedDirectory.test(relative(harnessDirectory, path))) {
+        hasPackage = true;
+        firstOfTests ??= 'package';
+        const name = packageNameFromPath(path);
+        if (name !== undefined) packages.add(name);
+      } else {
+        hasHost = true;
+      }
+      continue;
+    }
+    if (installedDirectory.test(path)) {
+      hasPackage = true;
+      firstOfTests ??= 'package';
+      const name = packageNameFromPath(path);
+      if (name !== undefined) packages.add(name);
+    } else {
+      hasProject = true;
+      firstOfTests ??= 'project';
+    }
+  }
+  return { hasProject, hasPackage, hasHost, packages: [...packages], firstOfTests };
 }
 
 function noteEnv(keys: readonly string[]): void {
   const run = currentRun();
   if (run === undefined || run.envAll || keys.every((key) => run.envKeys.has(key))) return;
-  if (!callers().some(isOfTests)) return;
-  for (const { envKeys } of [run, observer().ofPackages]) {
+  const stack = callers();
+  if (!stack.hasProject && !stack.hasPackage) return;
+  for (const { envKeys } of [run, ...stack.packages.map(packageObservations)]) {
     for (const key of keys) envKeys.add(key);
   }
 }
@@ -168,30 +233,31 @@ function noteEnv(keys: readonly string[]): void {
 function noteWholeEnv(): void {
   const run = currentRun();
   if (run === undefined || run.envAll) return;
-  if (!callers().some(isOfTests)) return;
+  const stack = callers();
+  if (!stack.hasProject && !stack.hasPackage) return;
   run.envAll = true;
-  observer().ofPackages.envAll = true;
+  for (const name of stack.packages) packageObservations(name).envAll = true;
 }
 
 function noteEffect(effect: string): void {
   const run = currentRun();
   if (run === undefined) return;
   run.externalEffect ??= effect;
-  const found = callers();
-  if (found.includes('package') && !found.includes('project')) {
-    observer().ofPackages.externalEffect ??= effect;
+  const stack = callers();
+  if (stack.hasPackage && !stack.hasProject) {
+    for (const name of stack.packages) packageObservations(name).externalEffect ??= effect;
   }
 }
 
 function noteMachineValue(name: string): void {
-  if (callers().find(isOfTests) === 'project') noteEffect(name);
+  if (callers().firstOfTests === 'project') noteEffect(name);
 }
 
 function noteNativeAddon(): void {
   const run = currentRun();
   if (run === undefined) return;
   run.loadedNativeAddon = true;
-  observer().ofPackages.loadedNativeAddon = true;
+  for (const name of callers().packages) packageObservations(name).loadedNativeAddon = true;
 }
 
 function canonical(path: string): string {
@@ -219,24 +285,29 @@ const isPrivate = (path: string): boolean => {
   );
 };
 
-function noteRead(value: unknown, sharing: 'by caller' | 'always' = 'by caller'): void {
+function noteRead(
+  value: unknown,
+  sharing: 'by caller' | 'always' = 'by caller',
+  kind: 'read' | 'probe' = 'read',
+): void {
   const run = currentRun();
   const path = pathOf(value);
   if (run === undefined || path === undefined) return;
   const place = canonical(path);
   if (installedDirectory.test(place) || isPrivate(place)) return;
-  const { projectRoot, ofPackages } = observer();
-  if (!isBelow(projectRoot, place)) {
+  const { projectRoot, ofUnknownPackages, exists } = observer();
+  const isOutside = !isBelow(projectRoot, place);
+  if (isOutside && !(kind === 'probe' && !exists(place))) {
     noteEffect('fs read outside project');
     return;
   }
-  const read = relative(projectRoot, isBelow(projectRoot, path) ? path : place);
+  const read = isOutside ? place : relative(projectRoot, isBelow(projectRoot, path) ? path : place);
   run.fsReads.add(read);
-  if (ofPackages.fsReads.has(read)) return;
-  const found = callers();
-  const isOfUnknownCaller = found.every((caller) => caller === 'node');
-  if (sharing === 'always' || found.includes('package') || isOfUnknownCaller) {
-    ofPackages.fsReads.add(read);
+  const stack = callers();
+  for (const name of stack.packages) packageObservations(name).fsReads.add(read);
+  const isOfUnknownCaller = !stack.hasProject && !stack.hasPackage && !stack.hasHost;
+  if (sharing === 'always' || isOfUnknownCaller) {
+    ofUnknownPackages.fsReads.add(read);
   }
 }
 
@@ -343,9 +414,12 @@ function noteCalls(owner: object, names: readonly string[], note: (name: string)
 const withSync = (names: readonly string[]): readonly string[] =>
   names.flatMap((name) => [name, `${name}Sync`]);
 
-const readCalls = [
-  ...withSync(['access', 'exists', 'lstat', 'openAsBlob', 'readFile', 'readlink', 'stat', 'statfs']),
-  ...['createReadStream', 'watch', 'watchFile'],
+const probeCalls = withSync(['access', 'exists', 'lstat', 'stat']);
+const contentReadCalls = [
+  ...withSync(['openAsBlob', 'readFile', 'readlink', 'statfs']),
+  'createReadStream',
+  'watch',
+  'watchFile',
 ];
 const writeCalls = [
   ...withSync(['appendFile', 'chmod', 'chown', 'lchmod', 'lchown', 'lutimes', 'mkdir', 'rm']),
@@ -390,7 +464,8 @@ function hookFiles(owner: object): void {
     noteCalls(Object(Reflect.get(owner, name)), ['native'], () => noteRealpath);
     noteCalls(owner, [name], () => noteRealpath);
   }
-  noteCalls(owner, readCalls, () => ([path]) => noteRead(path));
+  noteCalls(owner, probeCalls, () => ([path]) => noteRead(path, 'by caller', 'probe'));
+  noteCalls(owner, contentReadCalls, () => ([path]) => noteRead(path, 'by caller', 'read'));
   noteCalls(owner, withSync(['readdir', 'opendir']), () => noteListing);
   noteCalls(owner, withSync(['open']), () => noteOpen);
   noteCalls(owner, writeCalls, () => ([path]) => noteWrite(path));
@@ -459,7 +534,7 @@ function hookBuiltins(): void {
 function hookLateBuiltin(specifier: string): void {
   const state = observer();
   const isPackageLoader = specifier === 'node:module' || specifier === 'module';
-  if (isPackageLoader && state.sharedPackages === 'unused') state.sharedPackages = 'used';
+  if (isPackageLoader && state.sharedPackages !== 'none') state.sharedPackages = 'all';
   if (!['node:sqlite', 'node:wasi', 'wasi'].includes(specifier)) return;
   if (state.hookedModules.has(specifier)) return;
   state.hookedModules.add(specifier);
@@ -559,7 +634,8 @@ function noteReadOfConfigCode([value]: Values): void {
   const { run, projectRoot } = observer();
   const place = canonical(path);
   if (!isBelow(projectRoot, place) || installedDirectory.test(place)) return;
-  if (callers().some(isOfTests)) run?.fsReads.add(relative(projectRoot, place));
+  const stack = callers();
+  if (stack.hasProject || stack.hasPackage) run?.fsReads.add(relative(projectRoot, place));
 }
 
 export function observeConfigCode(projectRoot: string): void {

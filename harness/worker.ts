@@ -40,7 +40,7 @@ async function observed<Reply extends object>(
   file: number,
   run: () => Promise<Reply>,
 ): Promise<Reply & { readonly observed: ObservedInputs }> {
-  startObservingInputs(packageUsers.has(file) ? 'used' : 'unused');
+  startObservingInputs(packageUsers.of(file));
   const reply = await run();
   return { ...reply, observed: takeObservedInputs() };
 }

@@ -745,3 +745,67 @@ proptest! {
         prop_assert_eq!(changed, expected);
     }
 }
+
+#[test]
+fn an_observed_absent_absolute_path_changes_digest_when_created() {
+    let project = Files::new(&[(SPEC, "import './mutated';")]);
+    let outside = TempDir::new().unwrap();
+    let probed = outside.path().join("content/routers");
+    let observed = ObservedInputs {
+        fs_reads: BTreeSet::from([probed.to_string_lossy().into_owned()]),
+        ..ObservedInputs::default()
+    };
+    let absent = project.observed(&observed).unwrap();
+    fs::create_dir_all(&probed).unwrap();
+    let present = project.observed(&observed).unwrap();
+    assert_ne!(absent, present);
+}
+
+#[test]
+fn saving_refuses_a_file_whose_observed_input_changed_during_the_run() {
+    use crate::baseline::file::{Baseline, MeasuredFile};
+    use crate::baseline::run::CompletedRun;
+    use crate::baseline::tests::{passed, run_of};
+    use crate::cache::session::ResultCache;
+    use serde_json::json;
+
+    let project = Files::new(&[(SPEC, "import './mutated';"), ("input.txt", "before")]);
+    let root = ProjectRoot::open(project.directory.path()).unwrap();
+    let sources = find_source_files(&root, &[Glob::new("src/**").unwrap()], None).unwrap();
+    let build = build_project(&root, &sources, &project.build.path().join("build")).unwrap();
+    let settings = project.build.path().join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let store = project.build.path().join("store");
+    let file = TestFileId(0);
+    let cache = ResultCache::open(
+        &store,
+        &root,
+        &settings,
+        &build,
+        vec![],
+        BTreeSet::from([file]),
+        None,
+    );
+    let nothing = json!({
+        "reached": [], "differing": [], "steps": 0, "evaluations": 0, "timers": 0,
+        "isTimeSensitive": false,
+    });
+    let run: CompletedRun = run_of(&[passed("ok", &[1], &[1])], &nothing);
+    let measured = MeasuredFile::from_two_runs(run.clone(), &run).unwrap();
+    let baseline = Baseline {
+        measured: BTreeMap::from([(file, measured)]),
+        observed: BTreeMap::from([(
+            file,
+            ObservedInputs {
+                fs_reads: BTreeSet::from(["input.txt".into()]),
+                ..ObservedInputs::default()
+            },
+        )]),
+        ..Baseline::default()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    project.write("input.txt", "after");
+    let saved = cache.save(|_| &baseline, &RunOutcomes::default(), &RunOutcomes::default());
+    assert!(saved.written.is_ok());
+    assert_eq!(saved.refusals.get(&file), Some(&Refusal::ChangedDuringRun));
+}

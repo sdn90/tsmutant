@@ -171,10 +171,13 @@ test('a temporary directory of the run is private, and a link in it is not', asy
 
 test('a read outside the project and each write are external effects', async () => {
   const file = JSON.stringify(outside);
+  const absentOutside = `${outside}.absent`;
   for (const [body, expected] of [
     [`fs.readFileSync(${file});`, 'fs read outside project'],
     [`fs.readFileSync('escape.txt');`, 'fs read outside project'],
-    [`fs.existsSync(${file} + '.absent');`, 'fs read outside project'],
+    [`fs.statSync(${file});`, 'fs read outside project'],
+    [`fs.existsSync(${file});`, 'fs read outside project'],
+    [`try { fs.readFileSync(${JSON.stringify(absentOutside)}); } catch {}`, 'fs read outside project'],
     [`fs.writeFileSync('written.txt', '');`, 'fs write'],
     [`fs.closeSync(fs.openSync('age.txt', 'r+'));`, 'fs write'],
     [`fs.closeSync(fs.openSync('age.txt', fs.constants.O_RDWR));`, 'fs write'],
@@ -183,6 +186,12 @@ test('a read outside the project and each write are external effects', async () 
     const observed = await inputsOf(body, `import fs from 'node:fs';`);
     equal(observed.externalEffect, expected, body);
   }
+  const probed = await inputsOf(
+    `fs.existsSync(${JSON.stringify(absentOutside)});
+     try { fs.statSync(${JSON.stringify(absentOutside)}); } catch {}`,
+    `import fs from 'node:fs';`,
+  );
+  deepEqual(probed, reads(absentOutside));
 });
 
 test('network, processes and machine values are external effects when the code uses them', async () => {
@@ -247,11 +256,15 @@ test('a second install does not hide or repeat an observation', async () => {
   deepEqual(observed, { ...reads('age.txt'), envKeys: ['AGAIN'] });
 });
 
-test('what a package keeps in memory is an input of each file that uses packages', async () => {
+test('what a package keeps in memory is scoped to files that use that package', async () => {
   write(
     'node_modules/keeps/index.js',
     `const fs = require('node:fs'); let age;
      module.exports = () => age ??= fs.readFileSync('age.txt', 'utf8') + process.env.KEPT;`,
+  );
+  write(
+    'node_modules/other-pkg/index.js',
+    `module.exports = () => process.env.OTHER_KEPT;`,
   );
   const imports = `import keeps from 'keeps';`;
   const kept = { ...reads('age.txt'), envKeys: ['KEPT'] };
@@ -260,7 +273,21 @@ test('what a package keeps in memory is an input of each file that uses packages
   startObservingInputs();
   run();
   deepEqual(takeObservedInputs(), nothing);
-  startObservingInputs('used');
+  startObservingInputs(new Set(['other-pkg']));
+  run();
+  const ofOther = takeObservedInputs();
+  deepEqual(
+    [ofOther.envKeys.includes('KEPT'), ofOther.fsReads.includes('age.txt')],
+    [false, false],
+  );
+  startObservingInputs(new Set(['keeps']));
+  run();
+  const ofKeeps = takeObservedInputs();
+  deepEqual(
+    [ofKeeps.envKeys.includes('KEPT'), ofKeeps.fsReads.includes('age.txt')],
+    [true, true],
+  );
+  startObservingInputs('all');
   run();
   const { envKeys, fsReads } = takeObservedInputs();
   deepEqual([envKeys.includes('KEPT'), fsReads.includes('age.txt')], [true, true]);

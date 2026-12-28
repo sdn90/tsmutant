@@ -121,12 +121,14 @@ impl<'r> ResultCache<'r> {
         let saved: Vec<_> = self
             .keys
             .par_iter()
-            .filter(|&(file, key)| keys_now.get(file) == Some(key))
             .filter(|(file, _)| known.of_file(**file).is_none() || new.of_file(**file).is_some())
             .filter_map(|(&file, key)| {
                 let base_key = *key.as_ref().ok()?;
                 let baseline = baseline_with(file);
                 let recorded = RecordedBaseline::of(file, baseline)?;
+                if keys_now.get(&file) != Some(key) {
+                    return Some((file, Err(Refusal::ChangedDuringRun)));
+                }
                 let mut outcomes = match recorded {
                     RecordedBaseline::Unsupported(_) => FileOutcomes::default(),
                     RecordedBaseline::Repeatable(_) => [known, new]
@@ -143,7 +145,7 @@ impl<'r> ResultCache<'r> {
                     Err(refusal) => return Some((file, Err(refusal))),
                 };
                 if self.inputs.has_changed_since(self.opened, observed) {
-                    return None;
+                    return Some((file, Err(Refusal::ChangedDuringRun)));
                 }
                 let record = FileRecord::new(recorded, outcomes, &self.numbers[&file])?;
                 let written = self

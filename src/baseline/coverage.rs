@@ -35,6 +35,41 @@ pub fn load_observed_mutants(
     observed
 }
 
+const MIN_COSTLY_STEPS: u64 = 1_000;
+
+pub fn collapse_costly_subsets(
+    coverage: &mut BTreeMap<MutantId, Coverage>,
+    measured: &BTreeMap<TestFileId, MeasuredFile>,
+) {
+    for entry in coverage.values_mut() {
+        if let Coverage::Needed(needed) = entry {
+            let updated = needed
+                .iter()
+                .map(|(file, covering)| {
+                    let next = match (covering, measured.get(&file)) {
+                        (CoveringSet::Subset(tests), Some(MeasuredFile::Repeatable(run)))
+                            if subset_is_almost_whole(run, tests) =>
+                        {
+                            CoveringSet::Whole
+                        }
+                        _ => covering.clone(),
+                    };
+                    (file, next)
+                })
+                .collect();
+            if let Some(files) = NeededFiles::new(updated) {
+                *needed = files;
+            }
+        }
+    }
+}
+
+fn subset_is_almost_whole(run: &CompletedRun, tests: &[TestName]) -> bool {
+    let whole = run.cost().steps;
+    let subset = run.cost_of(tests).steps;
+    whole >= MIN_COSTLY_STEPS && subset.saturating_mul(2) >= whole
+}
+
 pub fn apply_reaching_only(coverage: &mut BTreeMap<MutantId, Coverage>) {
     for entry in coverage.values_mut() {
         if let Coverage::Needed(needed) = entry {

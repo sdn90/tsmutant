@@ -16,7 +16,8 @@ use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::baseline::coverage::{
-    apply_reaching_only, coverage_by_mutant, incomplete_files_by_mutant, load_observed_mutants,
+    apply_reaching_only, collapse_costly_subsets, coverage_by_mutant, incomplete_files_by_mutant,
+    load_observed_mutants,
 };
 use crate::baseline::relevance::RelevanceOfStockFiles;
 use crate::baseline::routes::RoutedBaseline;
@@ -243,6 +244,8 @@ pub fn run_project(
     };
     if request.evidence == EvidenceMode::Reaching {
         apply_reaching_only(&mut coverage);
+    } else {
+        collapse_costly_subsets(&mut coverage, measured);
     }
     let trace = match request.trace {
         Some(path) => RunTrace::create(path).map_err(|error| RunError::Trace {
