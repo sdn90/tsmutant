@@ -11,7 +11,7 @@ The second corpus is [OpenHands](https://github.com/OpenHands/OpenHands), a Reac
 | Tests | 4,240 in 539 files: 4,226 pass, 5 skipped, 9 todo |
 | Stock wall time | 58.6 to 85.3 s (3 runs) |
 
-The commit is not the newest one. The project moved to vitest 5 on 2026-09-22 (`941acff07`), and the last vitest 4 commit (`941acff07^`) has about 6,700 test calls in 720 files. That is more than 5,000 tests, the limit for a corpus here.
+The commit is not the newest one. The project moved to vitest 5 on 2026-09-22 (`941acff07`), and the last vitest 4 commit (`941acff07^`) has about 6,700 test calls in 720 files. That is more than 5,000 tests, the limit for a corpus here. Vitest 5 and `vite-plus` support were added after this corpus selection on 2026-12-26.
 
 The stock tests need `NODE_OPTIONS=--no-experimental-webstorage` on Node 26. See [Changes](#changes-to-the-installed-copy).
 
@@ -30,7 +30,7 @@ The facts come from the files of each project on 2026-12-26. "Files" counts test
 | excalidraw (`c2afe49b0`) | MIT | 3.0.6 | jsdom | not checked | 20 / 8 | not checked | 187 / ~3,000 | not run | not checked, 19 | vitest 3 |
 | Cline (`9989d1432`, `sdk/packages/ui`) | Apache-2.0 | 4.0 | jsdom | not checked | 0 / 0 | not checked | 45 / ~400 | not run | not checked, 0 | No `vi.mock` |
 
-Rejected from `package.json` alone, because they do not use vitest 4: actualbudget, cherry-studio, homarr and lobe-chat (vitest 5 at the newest commit), continue, jan, dyad, qwen-code and gemini-cli (vitest 3).
+Rejected from `package.json` alone, because they did not use Vitest 4 at the time: actualbudget, cherry-studio, homarr and lobe-chat (vitest 5 at the newest commit), continue, jan, dyad, qwen-code and gemini-cli (vitest 3).
 
 The reserve is headlamp. It passes 3 of 3 runs and it has `globals: true`, `vite-plugin-svgr`, `vite-plugin-node-polyfills` and storybook snapshot tests. It fails only the limit of 5,000 tests. goose is in the limits, but no file uses its alias.
 

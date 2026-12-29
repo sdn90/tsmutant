@@ -2,7 +2,7 @@
 
 A mutation run on a diff answers one question: do the tests check the code that changed? A mutant that survives in a changed line shows a behavior that no test checks.
 
-The project needs Node 22.18 or newer and Vitest 4 or Vitest 5. To use a local build instead of a release binary, build with `cargo install --path .` and set `TSMUTANT_BINARY` to its path.
+The project needs Node 22.18 or newer and Vitest 4, Vitest 5, or `vite-plus`. To use a local build instead of a release binary, build with `cargo install --path .` and set `TSMUTANT_BINARY` to its path.
 
 ## Check a pull request with GitHub Actions
 
@@ -49,7 +49,7 @@ Keep these 3 details:
 - The cache step comes after `npm ci`, because `npm ci` deletes `node_modules`.
 - The save step has `if: always()`. Without it, a run below the minimum score loses its results, and the next run starts again from zero.
 
-`--format github` writes each surviving mutant as an annotation on the pull request. `--min-score 80` makes the job fail when the mutation score is below 80.
+`--format github` writes each surviving or uncovered mutant as an annotation on the pull request. `--min-score 80` makes the job fail when the mutation score is below 80.
 
 ## Run the agent loop
 
@@ -94,7 +94,7 @@ Put `tsmutant.json` in the project directory. Each field is optional:
 
 | Field | Type | Value |
 |---|---|---|
-| `mutate` | array of strings | Globs of the source files to mutate |
+| `mutate` | array of strings | Globs of the source files to mutate. When omitted, tsmutant mutates modules imported by Vitest tests and `src/**`. |
 | `jobs` | integer, 1 or more | Number of lanes that do processor work |
 | `runLoop` | string | `auto`, `fast` or `stock` |
 | `loadMutants` | string | `run` or `ignore`, for mutants that run during module load and setup |
@@ -103,7 +103,7 @@ Put `tsmutant.json` in the project directory. Each field is optional:
 | `cache` | string | Cache directory |
 | `noCache` | boolean | `true` runs each test again and stores no results. Do not use it together with `cache` |
 | `minScore` | number | Lowest mutation score that passes |
-| `failOnSurvivors` | boolean | `true` makes the run fail when a mutant survives |
+| `failOnSurvivors` | boolean | `true` makes the run fail when any mutant survives or has no coverage |
 | `format` | string | Output format, such as `compact` or `github` |
 
 The same object can be the `"tsmutant"` field of `package.json`. When both exist, tsmutant reads only `tsmutant.json` and does not merge them. An unknown field is an error, so a typo cannot turn off a check.
@@ -115,7 +115,7 @@ Copy this text to `AGENTS.md`, or to a skill file:
 ```markdown
 ## Mutation tests
 
-After you change code in `src/` and its tests pass, check the tests with tsmutant:
+After you change source code and its tests pass, check the tests with tsmutant:
 
 1. Run `npx tsmutant --diff --format compact`.
 2. Read each surviving mutant. It is a change to the code that no test detects.

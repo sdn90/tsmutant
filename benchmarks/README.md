@@ -1,6 +1,6 @@
 # Benchmarks
 
-This document contains the full timing analysis, methodology limits, verdict-by-verdict comparisons, and reproduction commands behind the summary in [README.md](../README.md). All measurements compare tsmutant 0.1.0 with StrykerJS 10.2.0 on [es-toolkit](https://github.com/toss/es-toolkit) and [OpenHands](https://github.com/OpenHands/OpenHands).
+This document contains the full timing analysis, methodology limits, verdict-by-verdict comparisons, and reproduction commands behind the summary in [README.md](../README.md). All measurements compare tsmutant 0.1.0 with StrykerJS 10.2.0 on [es-toolkit](https://github.com/toss/es-toolkit) and [OpenHands](https://github.com/OpenHands/OpenHands). tsmutant 0.1.0 predates `--load-mutants ignore`, runtime-observed caching, `OwnedForkPool`, and per-test `fork()` snapshots.
 
 ## Timing results
 
@@ -25,15 +25,15 @@ Tests that wait on the real clock produce the smallest ratio. Across all of `src
 
 Processor time shows the same gap as wall time. On `src/array`, tsmutant uses 4.2 s and StrykerJS uses 495 s. On all of `src`, tsmutant uses 410 s and StrykerJS uses 6,086 s.
 
-Except for the default-settings row, the es-toolkit rows in the table ran with `--run-loop fast`. The default, `--run-loop auto`, also runs 3 test files in stock vitest and gives a verdict to 110 more mutants. Both settings were measured again at the current version, 5 runs each in turn: all of `src` takes 40.4 s (40.3 to 40.7) with `fast`, and `src/array` takes 0.95 s with both.
+Except for the default-settings row, the es-toolkit rows in the table ran with `--run-loop fast`. The default, `--run-loop auto`, also runs 3 test files in stock vitest and gives a verdict to 110 more mutants. Both settings were measured again at tsmutant 0.1.0, 5 runs each in turn: all of `src` takes 40.4 s (40.3 to 40.7) with `fast`, and `src/array` takes 0.95 s with both.
 
 ### OpenHands: most of the time is the tests
 
-The OpenHands benchmark mutates 3 folders (`src/components/shared`, `src/stores`, and `src/services`) covering 64 source files. The project has 4,240 tests across 539 files and uses jsdom, a setup file, Vite plugins, and `vi.mock` in 250 files. Because of the setup file, all OpenHands test files run in tsmutant's stock run loop.
+The OpenHands benchmark mutates 3 folders (`src/components/shared`, `src/stores`, and `src/services`) covering 64 source files. The project has 4,240 tests across 539 files and uses jsdom, a setup file, Vite plugins, and `vi.mock` in 250 files. At 0.1.0, the setup file sent all OpenHands test files to tsmutant's stock run loop.
 
 tsmutant made about 30,000 test-file runs in each benchmark, averaging 0.5 s per run (0.2 s to load modules and 0.3 s to execute tests). jsdom, React, and real waits in the tests take most of that time, and tsmutant does not shorten them. Total processor time is about 15,200 s per run for tsmutant and about 24,500 s for StrykerJS.
 
-Static mutants (mutants in top-level code evaluated at import or setup time, so every test file executes them) cost the most in both tools. OpenHands's setup file loads `src/services/settings.ts`, making its 28 top-level mutants active in all 537 test files that run. Any surviving static mutant requires running every test file against it. StrykerJS counts 380 such mutants in the subset and estimates that they take 95 % of its time. StrykerJS can skip them with `ignoreStatic`, whereas tsmutant has no such option, so both tools ran them here.
+Static mutants (mutants in top-level code evaluated at import or setup time, so every test file executes them) cost the most in both tools. OpenHands's setup file loads `src/services/settings.ts`, making its 28 top-level mutants active in all 537 test files that run. Any surviving static mutant requires running every test file against it. StrykerJS counts 380 such mutants in the subset and estimates that they take 95 % of its time. StrykerJS can skip them with `ignoreStatic`. At 0.1.0, tsmutant had no equivalent option (added later as `--load-mutants ignore`), so both tools ran them here.
 
 ## Limits of this comparison
 

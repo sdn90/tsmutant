@@ -53,7 +53,7 @@ export default {
 
 Globs: `src/**/*.{ts,tsx}` without `src/**/*.{test,spec}.{ts,tsx}`. StrykerJS found 1,071 files (measured).
 
-- This follows the rule of tsmutant (`src/**` without test files, `src/modules/discovery.rs`). `src` has no `.js` files.
+- This follows the tsmutant 0.1.0 default (`src/**` without test files, before Vite-driven source discovery). `src` has no `.js` files.
 - It includes `src/mocks`, `src/fixtures`, `src/dev`, the `.d.ts` files and the ignored file `src/i18n/declaration.ts`.
 - The own StrykerJS config of the project excludes these folders and `.d.ts` files.
 - The two file lists were not compared.

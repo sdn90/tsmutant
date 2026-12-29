@@ -24,31 +24,37 @@ The value 0 means that no mutant is active. The program is built one time, and a
 
 The rewrite works on the syntax tree and not on the text. A replaced operator token can give another tree: `a || b || c` with the second `||` changed to `&&` in the text is `a || (b && c)`, not `(a || b) && c`. The ternary fits each position that holds a value. Positions that hold a reference, such as the operand of `delete` or the callee in `a.b()`, get the switch on the full surrounding expression. Statement mutants use other forms, for example an early return for a removed function body. Some positions never hold a switch, because any switch there changes the meaning of the program. Examples are directives, module specifiers, types and enum members.
 
-There are 2 builds of each module, made from one table of mutation sites:
+The fast run loop (`src/modules/build.rs`) writes 2 builds of each module from one table of mutation sites:
 
 - The **baseline build** has record helpers in place of the ternaries. It records which mutants a test reaches, and whether the value of the mutant is different from the original value.
 - The **mutant build** has the ternaries.
+
+The stock run loop (`src/modules/instrumented_source.rs`) uses `unified_build` to write one 3-mode build of each module (`__tsmutant.record ? helper : ternary`, with leaf shortcuts and `evalBinary` or `evalTruth` for nested sites). Vitest opens once for each lane and switches between baseline, single-mutant, batched, and `visit` runs without rebuilding or restarting Vite.
 
 Both builds also count loop steps. The tests of the mutator fold the mutant build back for each mutant, and compare the result with an independent text mutant.
 
 ### Reach and the baseline
 
-Before any mutant runs, tsmutant runs each test file 2 times with the baseline build. This gives the reach of each test: the set of mutants whose code the test evaluates. Code that runs during load, collection, `beforeAll` or `afterAll` belongs to the whole file, not to one test.
+Before any mutant runs, tsmutant runs each test file 2 times in baseline mode (the baseline build in the fast loop, or the unified build with recording enabled in the stock loop). This gives the reach of each test: the set of mutants whose code the test evaluates. Code that runs during load, collection, `beforeAll` or `afterAll` belongs to the whole file, not to one test.
 
 If no run of a file evaluates a mutant, the file cannot detect it. The same is true if the mutant is evaluated but its value never differs, as long as the replaced expression has no side effects. tsmutant uses this second filter only for numbers, strings and booleans. All other values count as different.
 
-These filters need a baseline that repeats. If the 2 runs differ in reach or in step counts, the file has no reach data. It is then needed for each mutant in its import closure. This is slower, but it cannot lose a detection. A test that fails in both runs is a known failure. Its file stays in use and only the results of that test are ignored. A file that fails in only 1 of the 2 runs is excluded, because the same failure in a mutant run would look like a detection.
+These filters need a repeatable baseline, which tsmutant checks for each test rather than only for the whole file. If both baseline runs share the same test structure (`has_same_structure_as`) and only some tests differ in reach or step counts, deterministic sibling tests keep subset coverage alongside the unrepeatable tests (`[deterministic..., unrepeatable...]`). Imported mutants without repeatable reach fall back to the unrepeatable tests. If the file structure or file-level reach differs, the whole file falls back to its import closure. Files with any unrepeatable test do not batch or cache. A test that fails in both runs is a known failure. Its file stays in use and only the results of that test are ignored. A file that fails in only 1 of the 2 runs is excluded, because the same failure in a mutant run would look like a detection.
+
+Mutants observed during module load and setup run by default (`--load-mutants run`). Pass `--load-mutants ignore` to skip them.
 
 ### The unit of evidence
 
-The evidence for a verdict is a set of runs. One run is `(mutant, test file, selection)`. The mutant is active before the file loads, so mutants in top-level code need no special case. The project modules load again for each run, the file is collected again, and the selected tests run in file order with the concurrency that the file asks for. The run stops at the first failure.
+The evidence for a verdict is a set of runs. One run is `(mutant, test file, selection)`. The mutant is active before the file loads, so mutants in top-level code need no special case. Each run isolates module state, either by reloading modules or, in stock visit runs, by forking a clean copy-on-write snapshot before the first test that reaches the mutant (load-time mutants always run with the mutant active before load). The selected tests run in file order with the concurrency that the file asks for. The run stops at the first failure.
 
 There are 2 selections:
 
 - **Covering**: the tests of the file that reach the mutant.
 - **Whole**: all tests of the file.
 
-The covering tests run first, because they are few and usually find the mutant. If they pass, the whole file runs too. A test that does not reach the mutant can still see state that another test left behind, so a passing selection does not prove that the file passes.
+The covering tests run first, because they are few and usually find the mutant. With `--evidence whole` (the default), if they pass, the whole file runs too. A test that does not reach the mutant can still see state that another test left behind, so a passing selection does not prove that the file passes. With `--evidence reaching`, tsmutant stops after the covering tests pass.
+
+When a file takes 1,000 or more baseline steps and a covering subset already takes at least half of them (`subset.steps * 2 >= whole.steps`), tsmutant skips the subset step and runs the whole file directly.
 
 A selection can also fail for a reason that is not the mutant, for example because its tests depend on a test outside the selection. The first time a selection detects a mutant, tsmutant runs the same selection with no mutant. If that run fails, the selection gives no evidence and the whole file decides.
 
@@ -68,34 +74,26 @@ A test file is incomplete if it is excluded or if it has a known failure. `Ignor
 
 One detection is enough for `Killed` or `Timeout`, so the work on a mutant stops there. `Survived` needs each required run. There is no safe way to skip one, because a failure in any of them changes the verdict.
 
-The runs of one mutant go in a fixed order, one after the other on one worker. The report therefore does not depend on which worker is faster.
+The runs of one mutant follow a fixed order, one after the other, even when grouped into stock visit or batch runs across workers. The report therefore does not depend on which worker is faster.
 
 ## The 2 run loops
 
 A run loop is the part that loads modules, runs setup, runs the tests and resets the state. tsmutant has 2 of them, because no single one is both fast and complete.
 
-The **fast run loop** is a part of tsmutant. It loads modules from memory with its own loader, and uses the `@vitest/*` packages of the project for the test API. A new instance of the project modules costs a median of 30 µs for a test file of es-toolkit. After each run the worker compares global values with their first state. If a run left something that a reload does not repair, the process is replaced.
+The **fast run loop** is a part of tsmutant. It loads modules from memory with its own loader, and uses the `@vitest/*` packages of the project for the test API. It supports Vitest 4, Vitest 5, and `vite-plus/test`, plus local JS or TS `setupFiles`, string `resolve.alias` and `test.alias`, `define` and `defines`, and CommonJS globals (`require`, `module`, `exports`, and `import.meta.vitest`). A new instance of the project modules costs a median of 30 µs for a test file of es-toolkit. After each run the worker compares global values with their first state. If a run left something that a reload does not repair, the process is replaced. The fast loop is frozen for pure Node unit tests, and Vitest 5 falls back to stock if its layout lacks `dist/browser.js` or `dist/runtime.js`.
 
-The **stock run loop** drives the project's own vitest through its Node API. A Vite plugin gives the instrumented source to the project's pipeline, so aliases, plugins, `vi.mock`, setup files and DOM environments work as they do without tsmutant. A check confirms that each project module went through the plugin. Without it, a module that Vite bundled earlier would run with no mutants and no error.
+The **stock run loop** drives the project's Vitest (Vitest 4, Vitest 5, or `vite-plus`) through its Node API. It opens one `StockInstance` for each lane against the single 3-mode build. A Vite plugin gives the instrumented source to the project's pipeline, so aliases, plugins, `vi.mock`, setup files, and DOM environments work as they do without tsmutant. A check confirms that each project module went through the plugin. Without it, a module that Vite bundled earlier would run with no mutants and no error.
 
-Stock vitest starts a new worker for each run, and that start is about two thirds of the cost of a small run. tsmutant wraps the pool of the project and keeps the worker process. Vitest still receives the normal start, run and stop messages, and it makes and removes the DOM page itself. Between 2 runs, tsmutant restores globals, prototypes and environment variables, stops timers and loads packages again. A worker is replaced after 250 runs, because its memory grows.
-
-| Test file | New worker for each run | Kept worker |
-|---|---|---|
-| es-toolkit `chunk.spec.ts`, 2 modules, `forks` | 73.5 ms | 2.9 ms |
-| es-toolkit `template.spec.ts`, 414 modules, `forks` | 123.7 ms | 13.1 ms |
-| OpenHands `back-nav-button.test.tsx`, 52 modules, jsdom | 538 ms | 83.9 ms |
-| OpenHands `root-layout.test.tsx`, 289 modules, jsdom | 1,231 ms | 353 ms |
-
-The values are medians with 1 lane. The 2 es-toolkit rows were measured before the renewal of DOM state was added, which costs a Node test file 1 to 2 ms more.
-
-The wrapper uses private messages of vitest 4. For this reason a start check compares its behavior with what is expected before any result counts. If the check fails, or if the pool is not one that can be renewed, the stock pool runs with a new worker for each run. The Cloudflare Workers pool always gets a new `workerd` process, because a kept one leaked D1 and Durable Object data into the next run.
+- **Owned `fork()` worker pool (`OwnedForkPool`).** On macOS and Linux, for Vitest's `forks` pool, tsmutant replaces the pool with a template process (`harness/stock/pool/fork-pool.ts` and `fork-worker.ts`) that preloads `vitest/worker` once and calls OS `fork()` over private Unix `socketpair` channels (`FramedChannel`) for each run. Each run gets fresh OS-isolated memory through copy-on-write without resetting globals or intercepting private Vitest pool internals.
+- **Per-test `fork()` snapshots (`visit`).** For repeatable files without load-time mutant reach, one run child loads the file once and forks trial children in `beforeAll` or in `beforeEach` right before the first test that reaches each mutant (`startBefore`). Each boundary runs a null-branch (`active = 0`) control before accepting a non-passing result. Trial children relay read-only Vite RPC calls (`fetch`, `resolve`, `transform`, `resolveSnapshotPath`, and `getSourceMap`) through the parent and capture unhandled errors. Unusable boundaries (active handles, crashes, non-stack hook sequencing, or failed control) fall back to separate runs.
+- **Multi-project workspaces (`test.projects`).** Each `(test file, project, pool, environment, configDigest)` tuple is tracked as an independent `SpecIdentity`. Each spec routes to its single Vitest project, unlocking `visit` snapshots, batched runs, and per-project caching. Shared file paths are labeled `path [project]` in reports.
+- **Other pools.** `threads`, `vmThreads`, `vmForks`, and Cloudflare Workers run through the project's pool. Cloudflare Workers always uses a fresh `workerd` process for each run.
 
 ### How a test file is routed
 
 With `--run-loop auto`, a test file runs in the fast loop unless there is a reason that it cannot. There are 3 points where a file can go to the stock loop:
 
-1. The vitest config has a setting that the fast loop does not apply, such as `globalSetup`, a Vite plugin, or a setup file that is not a script of the project. All files go to stock vitest, and no fast worker starts.
+1. The Vitest config has a setting that the fast loop does not apply, such as `globalSetup`, third-party Vite plugins (beyond Vitest and allowlisted `vite-plus` plugins), `test.projects`, RegExp or `customResolver` aliases, unsupported `define` keys, or a setup file that is not a local JS or TS project script. All files go to stock Vitest, and no fast worker starts.
 2. The test file, a setup file or one of their static imports needs a feature that the fast loop lacks, such as `vi.mock` or a DOM environment.
 3. The fast baseline refuses the file, or one of its tests fails there with no mutant.
 
@@ -105,7 +103,7 @@ The route is a property of the file, not of the mutant. A mutant that files of b
 
 For one mutant, fast files run before stock files, because a fast run costs less and a detection ends the work. Fast files are ordered by their baseline timers, then by the number of mutants that they reach, then by their steps.
 
-Stock runs are expensive, so the order matters more there. The file that is most about the mutated source runs first. The rank uses the words that the 2 file names share, and then the share of the mutants reached by the test file that are in this source file. On a sample of 455 killed mutants of OpenHands, this order needed 628 runs, compared to 5,741 with the earlier order. The floor is 455.
+Stock runs are expensive, so the order matters more there. The file that is most about the mutated source runs first. The rank uses the words that the 2 file names share, and then the share of the mutants reached by the test file that are in this source file. On a sample of 455 killed mutants of OpenHands, this order needed 628 runs, compared to 5,741 with the earlier order. The floor is 455. In the stock loop, `WorkUnit::Visit` groups eligible covering and promoted whole-file mutants for the same file into multi-trial snapshot runs inside the main scheduling loop.
 
 Both loops share the lanes of `--jobs`. A sleeping test does not use a processor core, so up to 2 more lanes for each job take the mutants whose tests mostly wait.
 
@@ -136,7 +134,7 @@ The virtual clock has 2 visible effects:
 - A loop that reads the clock until a time is reached uses real time. In es-toolkit, 2 test files do this and use about half of the processor time of a full run.
 - A skipped wait is never late. In Node a timer is usually 1 to 2 ms late. A mutant that stock vitest detects only through that delay survives here. The known example is `debounce.ts:205` in es-toolkit, which stock vitest itself fails in about 6 of 10 runs.
 
-The stock loop has the real clock, because a virtual clock must load before vitest and the pool belongs to the project.
+The stock loop has the real clock, because a virtual clock must load before Vitest and the stock loop runs the project's Vitest worker.
 
 ## Failures that depend on time
 
@@ -150,22 +148,16 @@ In one run on the OpenHands subset, 1,009 failures ran a second time and 9 did n
 
 ## The result cache
 
-The cache holds evidence, not verdicts. One record belongs to one test file. It holds the baseline of the file and the outcome of each run. A stored outcome goes through the same scheduler and the same verdict function as a new one, so a cached run gives the same report.
+The cache holds evidence, not verdicts. Records use format `tsmutant results 2` with two-level keys `<base_key>-<observed_digest>`. Multi-project workspaces store records in per-spec buckets keyed by `(path, project, pool, environment, configDigest)`. Each record holds the baseline of the test file and the outcome of each run. A stored outcome goes through the same scheduler and the same verdict function as a new one, so a cached run gives the same report.
 
-The key of a record is a BLAKE3 hash of everything that can change the outcome:
-
-- the tsmutant executable, the run loop and the resolved settings
-- the Node version, the platform, the locale and the time zone
-- the environment variables, without those that a terminal sets for each session
-- each `package.json`, lockfile and install state file that the project or an imported package can see
-- the test file, its snapshot file, and the path, source text and resolved imports of each module in its import closure
-- all project files, if the closure imports a package other than vitest, or if the file runs in the stock loop
+- **Base key.** A BLAKE3 hash of the tsmutant executable, the run loop, the resolved settings, runtime environment variables (`inputs::runtime_environment()` hashes `TZ`, `LANG`, `NODE_ENV`, `NODE_OPTIONS`, `VITEST`, `CI`, and `LC_*`, `NODE_*`, `UV_*`, `V8_*`, `SSL_*`, `VITEST_*`, and `VITE_*` prefixes, plus the other listed runtime variables), the Node version, the platform, the locale, the time zone, each `package.json` and lockfile visible from the project and imported packages, the test file, its spec identity, its snapshot file, the modules in its import closure, pure local `setupFiles` closures, and (for stock runs) non-module project files.
+- **Observed key.** `harness/observe/inputs.ts` observes `process.env` reads (`envAll` on enumeration), `process.loadEnvFile`, `node:fs` and `node:fs/promises` reads (including absent outside-project `access`, `exists`, `lstat`, and `stat` probes), native addon loads (`process.dlopen`), `node:sqlite`, and external effects (`fetch`, `WebSocket`, `http`, `https`, `net`, `tls`, `dgram`, `dns`, `child_process`, and `worker_threads`). Per-package observations are scoped by package name via call stacks.
 
 A mutant has a number inside its closure, not a global number. A change in a file outside the closure therefore keeps the record.
 
-If tsmutant cannot name every input, it stores nothing. This applies to a file that imports `fs` or another module that reaches outside the process, an import with a computed specifier, a project with no lockfile, and a stock project with setup files. Results that can depend on the machine load are never stored either. These are baselines that do not repeat or that fail, stops at the wall clock, and time-sensitive failures.
+tsmutant stores nothing if it sees external I/O effects, modules Vitest loads outside the static graph, computed or unresolved imports, linked packages outside `node_modules`, missing lockfiles, `globalSetup` (scoped per project in multi-project workspaces), unreadable or non-project `setupFiles`, mid-run input changes (`ChangedDuringRun`), or pools where the observer cannot run (`vmThreads`, `vmForks`, and Cloudflare Workers). Failing or unrepeatable baselines, wall-clock stops, and time-sensitive failures are also not stored.
 
-Each test file keeps its 8 newest records. A run that stops before its end stores nothing.
+Each test file bucket keeps its 8 newest records. A run that stops before its end stores nothing.
 
 `--diff` is a separate filter. It keeps the mutants whose lines differ from a git revision. The build still holds all mutants, so a partial run and a full run share records.
 
@@ -173,7 +165,7 @@ Each test file keeps its 8 newest records. A run that stops before its end store
 
 The claims in the verdict table can be tested, and tsmutant has 2 commands for this.
 
-`tsmutant oracle` is the ground truth. It copies the project, writes one mutant as plain source text, and starts stock vitest in a new process on all test files that can import the mutated module. It uses no instrumentation, no kept worker and no virtual clock. It is slow: the median was 5.2 s for each mutant on es-toolkit.
+`tsmutant oracle` is the ground truth. It copies the project, writes one mutant as plain source text, and starts stock vitest in a new process on all test files that can import the mutated module. It uses no instrumentation, no fork pool or snapshot reuse, and no virtual clock. It is slow: the median was 5.2 s for each mutant on es-toolkit.
 
 `tsmutant compare` checks a run report against oracle reports. For `Survived` and `NoCoverage`, all files must pass. For `Killed` and `Timeout`, a file must fail. If all files pass, `compare` asks the oracle to run only the covering tests of the test file that made the detection. They must fail with the mutant and pass without it. `Ignored` makes no claim, so there is nothing to check.
 
@@ -191,35 +183,38 @@ The Rust program finds, instruments, schedules and reports. The TypeScript harne
 
 Modules in `src/`:
 
-- `cli.rs`: the commands and their options
-- `run/`, `run.rs`: the phases of `tsmutant run`, from the settings to the report
-- `modules/`: file discovery, import resolution, the module graph, and the output of both builds
-- `mutants/`: mutation operators, site collection, instrumentation and the step counter
+- `cli.rs` and `cli/`: the commands and their options
+- `config.rs`: reads `tsmutant.json` and `"tsmutant"` in `package.json`
+- `run/` and `run.rs`: the phases of `tsmutant run`, from settings to the report
+- `modules/`: file discovery (unioning Vitest imports and `src/**`), import resolution, the module graph, fast-loop builds, and unified 3-mode stock source
+- `mutants/`: mutation operators, site collection, instrumentation, and the step counter
 - `suite/`: the names of test files and tests
-- `baseline/`: reach, costs, the route of each file, and which tests are time-sensitive
-- `schedule/`: the order of runs, the budgets, second runs and the trace
-- `verdict.rs`: the evidence store and the verdict function
-- `workers/`: worker processes, lanes and the protocol
-- `cache/`: the key, the records and the reasons to store nothing
+- `baseline/`: reach, per-test repeatability, costs, the route of each file, and time-sensitive tests
+- `schedule/`: run order, budgets, `visit` batches, second runs, and streaming JSONL trace
+- `verdict.rs` and `verdict/`: the evidence store and the verdict function
+- `workers/`: worker processes, lanes, settings, and the protocol
+- `cache/`: two-level base and observed keys, setup-file closures, records, and refusals
 - `changes/`: the lines that `--diff` selects
-- `report/`: the JSON report and the summary
-- `oracle/`: plain mutants in stock vitest
+- `report/`: summary, compact, JSON, markdown, GitHub annotations, and score gates
+- `oracle/`: plain mutants in stock Vitest
 - `differential/`: the `compare` command
 
 Folders in `harness/`:
 
-- `settings/`: reads the vitest config and names what the fast loop does not support
+- `settings/`: reads the Vitest config and names what the fast loop does not support
 - `build/`: reads the manifest that the Rust side writes
-- `modules/`: the module loader of the fast loop
-- `realm/`: the virtual clock, pending work, and the check of global values
+- `modules/`: the fast-loop module loader, externals, and CommonJS globals
+- `observe/`: runtime input observer (`inputs.ts`), package attribution, and carrier helpers
+- `realm/`: the virtual clock, defines, pending work, and global-value checks
 - `run/`: baseline and evidence runs in the fast loop
 - `vitest/`: the test API of the fast loop, on top of the `@vitest/*` packages
-- `stock/plugin/`: the Vite plugin that supplies the instrumented source
-- `stock/pool/`: the kept worker, its renewal and its start check
-- `stock/run/`: the setup file and the runs of the stock loop
-- `stock/settings/`: the test files and imports, as the project's vitest sees them
+- `stock/plugin/`: the Vite plugin that supplies unified instrumented source
+- `stock/pool/`: `OwnedForkPool`, `fork-worker.ts`, `FramedChannel`, and pool selection
+- `stock/run/`: `setup.ts`, per-test `fork()` snapshot runner (`visit.ts`), and stock run plans
+- `stock/settings/`: per-project specs, `configDigest`, test files, setup files, and imports as Vitest sees them
+- `stock/snapshot/`: native `fork()` and `socketpair` addon (`fork.ts`) and `TrialForkHost` bridge
 - `dev/`: scripts that measure and compare parts of the harness
-- `tests/`: the tests of the harness and their fixtures
+- `tests/`: harness tests and fixtures
 
 ## Known limits and open items
 
@@ -233,8 +228,8 @@ Some differences from stock vitest come from the method and stay:
 
 These items are open:
 
-- **There is no option to skip static mutants.** A top-level mutant in a module that a setup file loads runs against every test file. In the OpenHands subset, 28 such mutants cause an estimated 15,000 of 30,738 runs.
-- **Each load of a test file tests one mutant.** Several mutants in one load would save time, but no sound rule for this is known.
-- **Only macOS was tested.** All measurements and checks ran on one Apple M4 Pro computer.
-- **Setup files send the whole project to stock vitest,** also the test files that do not need the setup.
-- **The kept worker does not cover the Cloudflare pool.** Each run there pays for the start of `workerd`, about 0.2 s.
+- **`tsmutant mutants` defaults to `src/**`.** Unlike `tsmutant run`, it does not yet use Vite-driven source discovery.
+- **Stock base keys include non-module project files.** Editing a non-module file such as `README.md` invalidates stock cache entries, while edits to unimported modules stay scoped.
+- **Non-`forks` pools do not use `OwnedForkPool` or runtime observation.** `vmThreads`, `vmForks`, and Cloudflare Workers refuse caching, and Cloudflare Workers pays for a fresh `workerd` process for each run (about 0.2 s).
+- **Runtime observation limits.** `harness/observe/inputs.ts` does not trace native file reads inside third-party plugins, `util.inspect(process.env)`, or `$VAR` expansion inside `.env` files.
+- **Benchmark platform coverage.** Benchmarks and real-repo profiling ran on macOS (Apple M4 Pro). Linux is covered by CI unit, wrapper, and harness tests.
